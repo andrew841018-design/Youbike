@@ -1,0 +1,25 @@
+unit_tests:
+  # 一站搬過一次（座標 A → B）、一站沒搬，放在同一個 test。副本實測，下面這些寫錯都會 FAIL：
+  # - A 放兩筆（08:00、08:30）：start_time 用成 max（A 只放一筆就抓不到）
+  # - A、B 配到不同氣象站：每一版都拿最新座標配到的站，舊的 mapping 被改寫（配同一站就抓不到）
+  # - 沒搬的站夾在 08:00 和 09:00 之間（08:15）：lead 漏了 partition by（少這站就抓不到）
+  # - end_time 用成這組座標最後一次出現的時間、join 只用站號，也都會 FAIL
+  - name: moved_station_keeps_old_mapping
+    model: int_station_weather_mapping
+    given:
+      - input: ref('stg_youbike_snapshot')
+        rows:
+          - {station_id: "500101001", latitude: 25.0, longitude: 121.5, slot_time: "2026-11-30 08:00:00+08"}    # 座標 A
+          - {station_id: "500101001", latitude: 25.0, longitude: 121.5, slot_time: "2026-11-30 08:30:00+08"}    # 座標 A
+          - {station_id: "500101001", latitude: 25.001, longitude: 121.5, slot_time: "2026-11-30 09:00:00+08"}  # 搬到座標 B（往北約 111 m）
+          - {station_id: "500101002", latitude: 25.1, longitude: 121.6, slot_time: "2026-11-30 08:15:00+08"}    # 沒搬的站
+      - input: ref('int_station_weather_nearest')
+        rows:
+          - {station_id: "500101001", latitude: 25.0, longitude: 121.5, weather_station_id: "C0A001"}    # 座標 A 配到的站
+          - {station_id: "500101001", latitude: 25.001, longitude: 121.5, weather_station_id: "C0A002"}  # 座標 B 配到另一個站
+          - {station_id: "500101002", latitude: 25.1, longitude: 121.6, weather_station_id: "C0A003"}
+    expect:
+      rows:
+        - {station_id: "500101001", start_time: "2026-11-30 08:00:00+08", end_time: "2026-11-30 09:00:00+08", weather_station_id: "C0A001"}
+        - {station_id: "500101001", start_time: "2026-11-30 09:00:00+08", end_time: null, weather_station_id: "C0A002"}
+        - {station_id: "500101002", start_time: "2026-11-30 08:15:00+08", end_time: null, weather_station_id: "C0A003"}

@@ -29,3 +29,26 @@ sources:
           - name: source_update_time
           - name: slot_time
           - name: ingested_at
+
+  - name: weather
+    schema: public
+    tables:
+      - name: weather_observation
+        columns:
+          - name: raw_id
+          - name: station_id
+          - name: latitude
+          - name: longitude
+          - name: publish_time
+          - name: observe_time
+          - name: temperature
+          - name: temperature_code
+          - name: humidity
+          - name: humidity_code
+          - name: wind_speed
+          - name: wind_speed_code
+          - name: pressure
+          - name: pressure_code
+          - name: precipitation
+          - name: precipitation_code
+          - name: ingested_at

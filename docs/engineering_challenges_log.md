@@ -15,6 +15,7 @@
 - 5. Airflow 重試與排程對帳
 - 6. Pydantic 來源模型
 - 7. dbt
+- 8. SQL：window function
 
 ## 1. 環境設定與 import
 
@@ -4557,3 +4558,68 @@ ScopeMismatch: You tried to access the function scoped fixture conn with a modul
 | `test_conn` | function | 每個測試要有自己的交易，測完收回；共用的話，測試 2 存的列會留給測試 3，結果互相干擾 |
 
 核對依據：2026-11-27 實跑。pytest（Youbike/.venv，Python 3.9.6），咖啡店三個例子在 scratchpad 單次執行；行號是當天 12:16 的 `test_weather_load.py` 與 11/10 的 `conftest.py`。
+
+## 8. SQL：window function
+
+### 主題重點
+
+- `lead(欄位) over (partition by 分組欄 order by 排序欄)`：在同一組裡照排序找「下一列」，把下一列這個欄位的值放到這一列的新欄位；沒有下一列就是 NULL，下一列本身不會被改。YouBike 用它算 mapping 的 `end_time`（有效期終點）：同一站下一組座標的起點。
+
+### 2026-12-01：`lead()`：把同一組下一列的值，放到這一列
+
+**一句話：** `lead(valid_from) over (partition by drink order by valid_from) as valid_to`：同一種飲料裡照 `valid_from` 排好，把下一列的 `valid_from` 放到這一列的 `valid_to`；後面沒有下一列，`lead` 自己回傳 NULL。
+
+問題（Andrew 12/01 依序問）：`effective_to` 要給什麼？NULL？從 query 新增欄位，不是要先有內容才能新增嗎？`lead` 是去抓下一欄的開始時間，放回自己這一欄的結束時間嗎？
+
+#### 1. 寫法拆開看
+
+| 部分 | 意思 |
+|---|---|
+| `lead(valid_from)` | 要抓哪一欄的值 |
+| `over (...)` | 在什麼範圍裡、照什麼順序找「下一列」 |
+| `partition by drink` | 同一組的列放在一起，只在組內找，不會抓到別組的值 |
+| `order by valid_from` | 組內照這欄排，排在後面的那列就是「下一列」 |
+| `as valid_to` | 抓到的值放在這個新欄位 |
+
+#### 2. 最小例子（飲料調價，實跑）
+
+```sql
+with price_change(drink, valid_from, price) as (
+    values ('latte', timestamptz '2026-01-01 00:00+08', 120),
+           ('latte', timestamptz '2026-03-01 00:00+08', 130),
+           ('tea',   timestamptz '2026-01-01 00:00+08', 50)
+)
+select drink, price, valid_from,
+       lead(valid_from) over (partition by drink order by valid_from) as valid_to
+from price_change
+order by drink, valid_from;
+```
+
+```text
+latte | 120 | 2026-01-01 00:00+08 | 2026-03-01 00:00+08   ← 拿下一列的 valid_from
+latte | 130 | 2026-03-01 00:00+08 | NULL                  ← 後面沒有下一列
+tea   |  50 | 2026-01-01 00:00+08 | NULL                  ← 只在 tea 這組裡找，不會拿到 latte 的值
+```
+
+#### 3. 幾個細節
+
+- 抓的是「下一列」（row），不是下一欄（column）。下一列本身不會被改，只是被讀。
+- 沒有下一列就是 NULL，這是 `lead` 自己給的，不用另外處理。用在有效期上，NULL 的意思是「到現在還在用」。
+- 欄位不用先建、也不用先有內容：dbt 模型就是一句 `select`，寫「算式 `as` 欄位名」，這一欄就出現了，每一列的值由算式算出來。跟 `int_station_hourly_availability.sql` 第 2 行的 `min(available_rent_bikes) as min_rent_bikes` 是同一回事：來源表沒有 `min_rent_bikes`，是那行算式造出來的。
+- 要對 `min()` 算出來的值做 `lead`，先把 `group by` 那段寫成一個 CTE，下一段再用 `lead`。
+
+#### 4. 用在 YouBike（任務 7 第 3 步）
+
+`int_station_weather_mapping` 的 `effective_to` = 同一站下一組座標的 `effective_from`。以 500104111 為例：
+
+| 座標 | `effective_from`（`min(slot_time)`） | `effective_to`（`lead` 抓下一列的起點） |
+|---|---|---|
+| 舊（25.09013, 121.52054） | 10/05 22:15 | 10/21 16:00 |
+| 新（25.090293…, 121.520365…） | 10/21 16:00 | NULL（還在用） |
+
+- `partition by station_id`：只在同一站裡找下一列；`order by effective_from`：起點早的排前面。
+- 不用 `max(slot_time)` 當結束：舊座標最後一次出現是 10/21 15:30，用它的話兩段之間會空出一段，不屬於任何一版；500106123 新舊座標之間沒資料的時段約 27 小時（10/07 11:45～10/08 14:30）。用下一組的起點，前後剛好接上。
+- 某個 `slot_time` 屬於「`effective_from` ≤ slot_time < `effective_to`」的那一版（`effective_to` 是 NULL 就只看前半）。這個比對是第 5 步 join 時寫在 `on` 後面。
+- 12/01 定案：模型輸出的欄位名是 `start_time`、`end_time`（就是上面說的 `effective_from`、`effective_to`，Andrew 照自己的命名改），`mapping_version` 拿掉了：判斷某個小時用哪一版靠起訖時間就夠，站號＋`start_time` 也已經分得出每一版。
+
+核對依據：飲料例子 2026-11-30 在測試庫用 `VALUES` 實跑（唯讀，不讀寫任何表）；500104111、500106123 的時間來自 2026-12-01 和 2026-11-30 正式庫的唯讀查詢（500104111 舊座標 10/05 22:15～10/21 15:30、新座標 10/21 16:00 起）。

@@ -1,0 +1,44 @@
+unit_tests:
+  # ① 兩個氣象站都在 20 km 內 → 配近的。遠的給較小站號、排前面：只照站號或照輸入順序挑就會錯
+  - name: nearest_station_within_20km
+    model: int_station_weather_nearest
+    given:
+      - input: ref('stg_youbike_snapshot')
+        rows:
+          - {station_id: "500101001", latitude: 25.0, longitude: 121.5}
+      - input: ref('stg_weather_observation')
+        rows:
+          - {station_id: "C0A001", latitude: 25.1, longitude: 121.5}   # 往北 0.1 度，約 11.12 km
+          - {station_id: "C0A002", latitude: 25.01, longitude: 121.5}  # 往北 0.01 度，約 1.11 km
+    expect:
+      rows:
+        - {station_id: "500101001", weather_station_id: "C0A002", match_status: "matched"}
+
+  # ② 兩個氣象站座標一模一樣（同距離）→ 配站號小的。排反（desc）會 FAIL；漏掉第二個排序還是 PASS：模型第 8 行 distinct 之後小站號剛好先到，這裡列的順序不影響
+  - name: same_distance_picks_smaller_id
+    model: int_station_weather_nearest
+    given:
+      - input: ref('stg_youbike_snapshot')
+        rows:
+          - {station_id: "500101001", latitude: 25.0, longitude: 121.5}
+      - input: ref('stg_weather_observation')
+        rows:
+          - {station_id: "C0A002", latitude: 25.05, longitude: 121.5}
+          - {station_id: "C0A001", latitude: 25.05, longitude: 121.5}
+    expect:
+      rows:
+        - {station_id: "500101001", weather_station_id: "C0A001", match_status: "matched"}
+
+  # ③ 最近的氣象站剛過 20 km → 氣象站 NULL、unmatched。放在剛過門檻的地方：門檻寫錯就會被抓到
+  - name: nothing_within_20km_unmatched
+    model: int_station_weather_nearest
+    given:
+      - input: ref('stg_youbike_snapshot')
+        rows:
+          - {station_id: "500101001", latitude: 25.0, longitude: 121.5}
+      - input: ref('stg_weather_observation')
+        rows:
+          - {station_id: "C0A001", latitude: 25.18, longitude: 121.5}  # 往北 0.18 度，約 20.02 km
+    expect:
+      rows:
+        - {station_id: "500101001", weather_station_id: null, match_status: "unmatched"}
