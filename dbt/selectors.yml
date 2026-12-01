@@ -4,8 +4,10 @@ selectors:
     default: true
     definition:
       union:
-        - method: fqn # full qualified name,each files have one unique fqn
+        - method: fqn # fully qualified name, each file has one unique fqn
           value: "*"
         - exclude:
             - method: tag
               value: monthly
+            - method: tag
+              value: weather
