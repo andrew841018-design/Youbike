@@ -1,0 +1,22 @@
+unit_tests:
+  # 一個 test：每個氣象站 × 每個小時，接到觀測才有一格（小時清單是最早到最晚觀測的整點：09:00、10:00）。
+  # 每格取這一小時內（slot_hour 到小時結束，兩端都算）最新的一筆；接不到觀測的小時不留（inner join，2026-12-02 改）。降水不轉：T 留 NULL，記號在 rainfall_code。
+  # 每筆在抓什麼錯（2026-12-01 舊版 SQL 實測 PASS=9、temperature／humidity 別名對調突變 FAIL；2026-12-02 改 inner join 後 16:38 重跑 PASS，突變沒重跑）：
+  # - C0A001 09:00（T）：T 被轉成 0；這站只有這筆，10:00 接不到觀測、不能有這一格（沒有下限會多出 C0A001 10:00 一列、接到 09:00 這筆；用 left join 會多出一列整格 NULL）
+  # - C0A002 10:00 那筆四要素給互異值（20.5／60.0／3.2／1013.2）：四欄對調或接到別欄會 FAIL，也證明整格取同一筆
+  # - C0A002 09:00：比較舊的那筆，排序寫成由舊到新會選到它
+  # - C0A002 10:00：剛好在 09:00 那格的結束時間，小時結束那一刻沒算會改選 09:00 那筆；也讓小時清單延伸到 10:00
+  # - row_number 漏了 weather_station_id：09:00 只剩一格（選到 C0A002 10:00）；漏了 slot_hour：C0A002 只剩一格
+  - name: hourly_latest_within_hour
+    model: int_weather_station_hourly
+    given:
+      - input: ref('stg_weather_observation')
+        rows:
+          - {station_id: "C0A001", observe_time: "2026-11-30 09:00:00+08", temperature: null, humidity: null, wind_speed: null, pressure: null, rainfall_daily_cumulative: null, rainfall_code: "T"}
+          - {station_id: "C0A002", observe_time: "2026-11-30 09:00:00+08", temperature: null, humidity: null, wind_speed: null, pressure: null, rainfall_daily_cumulative: 0.0, rainfall_code: null}
+          - {station_id: "C0A002", observe_time: "2026-11-30 10:00:00+08", temperature: 20.5, humidity: 60.0, wind_speed: 3.2, pressure: 1013.2, rainfall_daily_cumulative: 1.0, rainfall_code: null}
+    expect:
+      rows:
+        - {weather_station_id: "C0A001", slot_hour: "2026-11-30 09:00:00+08", observe_time: "2026-11-30 09:00:00+08", temperature: null, humidity: null, wind_speed: null, pressure: null, rainfall_daily_cumulative: null, rainfall_code: "T"}
+        - {weather_station_id: "C0A002", slot_hour: "2026-11-30 09:00:00+08", observe_time: "2026-11-30 10:00:00+08", temperature: 20.5, humidity: 60.0, wind_speed: 3.2, pressure: 1013.2, rainfall_daily_cumulative: 1.0, rainfall_code: null}
+        - {weather_station_id: "C0A002", slot_hour: "2026-11-30 10:00:00+08", observe_time: "2026-11-30 10:00:00+08", temperature: 20.5, humidity: 60.0, wind_speed: 3.2, pressure: 1013.2, rainfall_daily_cumulative: 1.0, rainfall_code: null}

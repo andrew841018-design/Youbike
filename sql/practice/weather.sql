@@ -20,8 +20,8 @@ CREATE TABLE weather_observation (
     wind_speed_code TEXT CHECK ((wind_speed IS NULL) <> (wind_speed_code IS NULL)),
     pressure DOUBLE PRECISION CHECK (pressure NOT IN (-99, -98)),
     pressure_code TEXT CHECK ((pressure IS NULL) <> (pressure_code IS NULL)),
-    precipitation DOUBLE PRECISION CHECK (precipitation NOT IN (-99, -98)),
-    precipitation_code TEXT CHECK ((precipitation IS NULL) <> (precipitation_code IS NULL)),
+    rainfall_daily_cumulative DOUBLE PRECISION CHECK (rainfall_daily_cumulative NOT IN (-99, -98)),
+    rainfall_code TEXT CHECK ((rainfall_daily_cumulative IS NULL) <> (rainfall_code IS NULL)),
     ingested_at TIMESTAMPTZ NOT NULL default now(),
     -- 一站一個觀測時間只有一列
     PRIMARY KEY(station_id, observe_time)

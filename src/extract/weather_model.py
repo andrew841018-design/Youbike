@@ -24,8 +24,8 @@ class Weather_Station(BaseModel):
     WindSpeed_code: Annotated[Optional[weather_error_code], BeforeValidator(keep_error_code)] = Field(validation_alias=AliasPath("WeatherElement", "WindSpeed"))
     Pressure: Annotated[Optional[float], BeforeValidator(transform_invalid_code)] = Field(validation_alias=AliasPath("WeatherElement", "AirPressure"))
     Pressure_code: Annotated[Optional[weather_error_code], BeforeValidator(keep_error_code)] = Field(validation_alias=AliasPath("WeatherElement", "AirPressure"))
-    Precipitation: Annotated[Optional[float], BeforeValidator(transform_invalid_code)] = Field(validation_alias=AliasPath("WeatherElement", "Now", "Precipitation"))
-    Precipitation_code: Annotated[Optional[weather_error_code], BeforeValidator(keep_error_code)] = Field(validation_alias=AliasPath("WeatherElement", "Now", "Precipitation"))
+    RainfallDailyCumulative: Annotated[Optional[float], BeforeValidator(transform_invalid_code)] = Field(validation_alias=AliasPath("WeatherElement", "Now", "Precipitation"))
+    RainfallDailyCumulative_code: Annotated[Optional[weather_error_code], BeforeValidator(keep_error_code)] = Field(validation_alias=AliasPath("WeatherElement", "Now", "Precipitation"))
         
         
 """ check every station at same time, each station is on the list"""

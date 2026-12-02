@@ -39,7 +39,7 @@ def store_weather_observation(conn, raw_id):
             (raw_id,station_id,latitude,longitude,publish_time,observe_time,
             temperature,temperature_code,humidity,humidity_code,
             wind_speed,wind_speed_code,pressure,pressure_code,
-            precipitation,precipitation_code)
+            rainfall_daily_cumulative,rainfall_code)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (station_id,observe_time) DO UPDATE SET
             raw_id = excluded.raw_id,
@@ -54,14 +54,14 @@ def store_weather_observation(conn, raw_id):
             wind_speed_code = excluded.wind_speed_code,
             pressure = excluded.pressure,
             pressure_code = excluded.pressure_code,
-            precipitation = excluded.precipitation,
-            precipitation_code = excluded.precipitation_code,
+            rainfall_daily_cumulative = excluded.rainfall_daily_cumulative,
+            rainfall_code = excluded.rainfall_code,
             ingested_at = now()
             WHERE excluded.publish_time > weather_observation.publish_time
             """, (raw_id,station.station_id,station.Latitude,station.Longitude,r.published_at,station.observe_time,
                   station.Temperature,station.Temperature_code,station.Humidity,station.Humidity_code,
                   station.WindSpeed,station.WindSpeed_code,station.Pressure,station.Pressure_code,
-                  station.Precipitation,station.Precipitation_code))
+                  station.RainfallDailyCumulative,station.RainfallDailyCumulative_code))
 
         
 if __name__ == "__main__":
