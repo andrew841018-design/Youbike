@@ -1,0 +1,76 @@
+unit_tests:
+  # 兩個 test：（一）對應版本與缺測、（二）晚到重處理。時間都寫台北（+08）；slot_hour 是那一小時的開始，小時結束＝slot_hour＋1 小時。
+  # 2026-12-02 Andrew：不留 NULL，只放有 mapping 版本、也接得到天氣的站點小時（接 mapping、接天氣都用 inner join）。
+  # model 跟著 B 的檔名（mart_station_hourly_youbike_merge）；B 再改名要一起改兩個 test 的 model，找不到 model 整個 dbt（含正式排程）會解析失敗。
+  # 模型用了 is_incremental() 之後，每個 test 都要寫 is_incremental 的覆寫，不然一樣整個解析失敗，所以（一）也寫（false）。
+  #
+  # （一）每筆在抓什麼錯：
+  # - 500101001 的第一版 08:35 才開始：08:00 那格仍要配到 C0A001（用小時開始那一刻的版本會配不到，這列就不見）
+  # - 500101001 10:00：C0A001 那小時沒有觀測（第 4 步沒有這一列）→ 這一列不能出現（接天氣用 left join 會多這列、天氣 NULL）
+  # - 500101002 在 09:00 整點從 C0A001 搬到 C0A002：08:00 那格要留在 C0A001（版本開始寫成 <= 或版本結束寫成 > 都會錯）；
+  #   09:00 那格要用 C0A002（漏了版本結束的條件會多一列）；只用站號接 mapping，每小時會變兩列
+  # - C0A001、C0A002 在 08:00 都有天氣、值不一樣：接天氣漏了 weather_station_id 會變兩列
+  # - C0A002 在 08:00、09:00 都有天氣：接天氣漏了 slot_hour 會變兩列
+  # - expect 比 temperature：接天氣用錯欄（例如拿 YouBike 的 station_id 去對氣象站號）會一列都接不到
+  - name: weather_follows_mapping_version
+    model: mart_station_hourly_youbike_merge
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('mart_station_hourly')
+        rows:
+          - {station_id: "500101001", slot_hour: "2026-11-30 08:00:00+08"}
+          - {station_id: "500101001", slot_hour: "2026-11-30 10:00:00+08"}
+          - {station_id: "500101002", slot_hour: "2026-11-30 08:00:00+08"}
+          - {station_id: "500101002", slot_hour: "2026-11-30 09:00:00+08"}
+      - input: ref('int_station_weather_mapping')
+        rows:
+          - {station_id: "500101001", start_time: "2026-11-30 08:35:00+08", end_time: null, weather_station_id: "C0A001"}
+          - {station_id: "500101002", start_time: "2026-11-30 07:00:00+08", end_time: "2026-11-30 09:00:00+08", weather_station_id: "C0A001"}
+          - {station_id: "500101002", start_time: "2026-11-30 09:00:00+08", end_time: null, weather_station_id: "C0A002"}
+      - input: ref('int_weather_station_hourly')
+        rows:
+          - {weather_station_id: "C0A001", slot_hour: "2026-11-30 08:00:00+08", temperature: 20.0}
+          - {weather_station_id: "C0A002", slot_hour: "2026-11-30 08:00:00+08", temperature: 25.0}
+          - {weather_station_id: "C0A002", slot_hour: "2026-11-30 09:00:00+08", temperature: 26.0}
+    expect:
+      rows:
+        - {station_id: "500101001", slot_hour: "2026-11-30 08:00:00+08", weather_station_id: "C0A001", temperature: 20.0}
+        - {station_id: "500101002", slot_hour: "2026-11-30 08:00:00+08", weather_station_id: "C0A001", temperature: 20.0}
+        - {station_id: "500101002", slot_hour: "2026-11-30 09:00:00+08", weather_station_id: "C0A002", temperature: 26.0}
+
+  # （二）this 是上次跑完時表裡的樣子（放一列別站的），watermark＝this 裡最大的 last_ingested_at＝10:20。
+  # 三個小時都給天氣：沒天氣的小時本來就不會出現，拿來測 watermark 測不到。每筆在抓什麼錯：
+  # - 500101001 08:00：YouBike 08:30 比 watermark 舊，C0A001 08:00 的天氣 10:25 才進來（晚到）→ 要出現、last_ingested_at＝10:25
+  #   （watermark 只看 YouBike 會少這列；last_ingested_at 只取 YouBike 會是 08:30）
+  # - 500101001 09:00：YouBike 09:30、天氣 10:10，兩邊都比 watermark 舊 → 不能出現（沒寫 incremental 的 where 會多這列）
+  # - 500101001 10:00：YouBike 10:30 比 watermark 新、天氣 10:10 比較舊 → 要出現、last_ingested_at＝10:30
+  #   （watermark 只看天氣會少這列；last_ingested_at 只取天氣會是 10:10）
+  # 用到 this 的 test，dbt 要從資料庫讀 B 的表才知道欄位型別：測試庫還沒有 B 的表時會報 relation doesn't exist，檢查時助理先用 dbt run --empty 建空表。
+  - name: late_weather_reprocessed
+    model: mart_station_hourly_youbike_merge
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: ref('mart_station_hourly')
+        rows:
+          - {station_id: "500101001", slot_hour: "2026-11-30 08:00:00+08", last_ingested_at: "2026-11-30 08:30:00+08"}
+          - {station_id: "500101001", slot_hour: "2026-11-30 09:00:00+08", last_ingested_at: "2026-11-30 09:30:00+08"}
+          - {station_id: "500101001", slot_hour: "2026-11-30 10:00:00+08", last_ingested_at: "2026-11-30 10:30:00+08"}
+      - input: ref('int_station_weather_mapping')
+        rows:
+          - {station_id: "500101001", start_time: "2026-11-30 07:00:00+08", end_time: null, weather_station_id: "C0A001"}
+      - input: ref('int_weather_station_hourly')
+        rows:
+          - {weather_station_id: "C0A001", slot_hour: "2026-11-30 08:00:00+08", ingested_at: "2026-11-30 10:25:00+08"}
+          - {weather_station_id: "C0A001", slot_hour: "2026-11-30 09:00:00+08", ingested_at: "2026-11-30 10:10:00+08"}
+          - {weather_station_id: "C0A001", slot_hour: "2026-11-30 10:00:00+08", ingested_at: "2026-11-30 10:10:00+08"}
+      - input: this
+        rows:
+          - {station_id: "500101002", slot_hour: "2026-11-30 10:00:00+08", last_ingested_at: "2026-11-30 10:20:00+08"}
+    expect:
+      rows:
+        - {station_id: "500101001", slot_hour: "2026-11-30 08:00:00+08", last_ingested_at: "2026-11-30 10:25:00+08"}
+        - {station_id: "500101001", slot_hour: "2026-11-30 10:00:00+08", last_ingested_at: "2026-11-30 10:30:00+08"}
