@@ -49,6 +49,6 @@ sources:
           - name: wind_speed_code
           - name: pressure
           - name: pressure_code
-          - name: precipitation
-          - name: precipitation_code
+          - name: rainfall_daily_cumulative
+          - name: rainfall_code
           - name: ingested_at

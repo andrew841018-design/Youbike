@@ -16,6 +16,7 @@
 - 6. Pydantic 來源模型
 - 7. dbt
 - 8. SQL：window function
+- 9. SQL：join 與時間對齊
 
 ## 1. 環境設定與 import
 
@@ -2155,6 +2156,7 @@ same object: False
 - 目前的決定：`coverage` 與 `sample_count` 於 2026-11-13 拿掉（漏抓看 `run_status`）；mart 用 `ref` 讀 intermediate、不重算；新鮮度要不要放 mart 待 Andrew 決定。
 - dbt 失敗不會變成 Python 的例外，只會回傳結束碼 1：`subprocess.run` 預設不 raise（加 `check=True` 才會），D19 用 `assert returncode != 0` 加上錯誤訊息確認；正式環境由 Airflow 看結束碼，把 task 標成 failed。
 - 中斷安全靠交易加 watermark：mart 自己記上次寫到哪（最大的 `last_ingested_at`），整批寫入在同一個交易、最後才 COMMIT，中斷就整批不算、watermark 不動，下次從同一個位置重做；每列各自 commit 會讓 watermark 跳過還沒寫的舊列。delete+insert 管的是另一件事：mart 一小時一列、資料每半小時一批，同一站同一小時會被重寫，先刪再寫才不會變兩列。
+- watermark 已經是最新（這次沒有新資料）時，incremental 這次幾乎沒輸出，但表不會被清掉：SELECT 的結果只是「這次要換的那一批」，delete+insert 只刪表裡跟這批同 key 的列，再插入這批。用 `>=` 時，剛好等於 watermark 的列會再輸出一次，刪掉再插回一樣的內容；用 `>` 就是 0 列。真的會一直沒輸出的是空表：max 是 NULL，`>= NULL` 永遠不成立，所以第一次真的建置要加 `--full-refresh`（2026-12-03）。
 
 ### 2026-11-10：sources.yml 是做什麼的，以及資料庫、schema、表三層名字
 
@@ -4134,7 +4136,7 @@ TypeAdapter(List[Product]).validate_python(data)  → [Product(...), Product(...
 | `T` | 雨跡：有下雨，少到量不出來 | 只有降水 |
 | `-98` | 連續 6 小時無降水 | 只有降水 |
 
-11/24 那份只出現 `-99`（每個要素 24–28 站）。`T` 其實是「有下雨」，`-98` 是「最近 6 小時沒下」、不等於「今天都沒下」，要不要當 0 到 D25 再定。
+11/24 那份只出現 `-99`（每個要素 24–28 站）。`T` 其實是「有下雨」，`-98` 是「最近 6 小時沒下」、不等於「今天都沒下」，要不要當 0 到 D25 再定。（2026-12-01 定案：都不轉。Andrew：T 接近 0 但不是 0，不可以轉成 0；-98、-99、X 也留 NULL，看記號欄分辨。）
 
 `-99` 能轉成數字，問題是意思錯：
 
@@ -4559,11 +4561,95 @@ ScopeMismatch: You tried to access the function scoped fixture conn with a modul
 
 核對依據：2026-11-27 實跑。pytest（Youbike/.venv，Python 3.9.6），咖啡店三個例子在 scratchpad 單次執行；行號是當天 12:16 的 `test_weather_load.py` 與 11/10 的 `conftest.py`。
 
+### 2026-12-03：watermark 已經是最新時，incremental 這次幾乎沒輸出，表也不會被清掉
+
+問題：B（`dbt/models/marts/mart_station_hourly_youbike_merge.sql`）第 29–33 行是：
+
+```sql
+select *
+from merge
+{% if is_incremental() %}
+where last_ingested_at >= (select max(last_ingested_at) from {{this}})
+{% endif %}
+```
+
+如果上次的 watermark 已經是最晚的（這次沒有新資料），這個 model 不就沒輸出了？
+
+**一句話：** 會幾乎沒輸出，但這是正常的，表不會被清掉。沒有新資料，本來就沒東西要更新。
+
+#### 1. 輸出是「這一批」，不是整張表
+
+incremental 跑的時候，SELECT 出來的不是整張表，而是「這次要更新的那一批」（11/17 那則：先放進暫存表）。dbt 拿這一批對表做第 5 行的 delete+insert：
+
+1. 表裡跟這批同 station_id＋slot_hour（第 4 行）的列先刪掉。
+2. 再把這批插進去。
+
+這批是空的，就是什麼都不刪、什麼都不插，表裡原本的列全部留著。
+
+#### 2. 第 32 行是 `>=`，不會真的變空
+
+剛好等於 watermark 的那幾列（上次最後進來的那批）會再輸出一次，被刪掉後插回一模一樣的內容，表不變。11/17 那則的 inc_filtered、inc_keyed 用的是 `>`，所以 run 3（沒有新資料）是 `INSERT 0 0`。
+
+#### 3. 最小例子（實跑）
+
+情境：上次跑完表裡有 3 列，最大的 last_ingested_at 是 10:10；這次上游沒有新資料。
+
+```sql
+with this_table(station_id, slot_hour, temperature, last_ingested_at) as (   -- 上次跑完、表裡已經有的（像 {{this}}）
+    values ('S1', timestamptz '2026-11-30 08:00+08', 20.0, timestamptz '2026-11-30 09:10+08'),
+           ('S1', timestamptz '2026-11-30 09:00+08', 21.0, timestamptz '2026-11-30 10:10+08'),
+           ('S2', timestamptz '2026-11-30 09:00+08', 22.0, timestamptz '2026-11-30 10:10+08')
+),
+merge as (          -- 像 B 第 19–28 行：這次上游算出來的。沒有新資料，所以跟上次一模一樣
+    select * from this_table
+),
+batch as (          -- 像 B 第 29–33 行：這次 model 的輸出
+    select * from merge
+    where last_ingested_at >= (select max(last_ingested_at) from this_table)
+),
+after_run as (      -- 像 B 第 4、5 行的 delete+insert：表裡跟 batch 同 station_id＋slot_hour 的先刪掉，再插入 batch
+    select * from this_table t
+    where not exists (select 1 from batch b where b.station_id = t.station_id and b.slot_hour = t.slot_hour)
+    union all
+    select * from batch
+)
+select which, station_id, to_char(slot_hour, 'HH24:MI') as slot_hour, temperature,
+       to_char(last_ingested_at, 'HH24:MI') as last_ingested_at
+from (select '1 batch' as which, * from batch
+      union all
+      select '2 after_run' as which, * from after_run) x
+order by which, station_id, slot_hour;
+```
+
+輸出：
+
+| 哪一份 | station_id | slot_hour | temperature | last_ingested_at |
+|---|---|---|---|---|
+| 這次的輸出（batch） | S1 | 09:00 | 21.0 | 10:10 |
+| 這次的輸出（batch） | S2 | 09:00 | 22.0 | 10:10 |
+| 跑完後的表 | S1 | 08:00 | 20.0 | 09:10 |
+| 跑完後的表 | S1 | 09:00 | 21.0 | 10:10 |
+| 跑完後的表 | S2 | 09:00 | 22.0 | 10:10 |
+
+- 這次的輸出只有剛好等於 10:10 的兩列。
+- 跑完後的表還是那 3 列。S1 08:00 不在這次的輸出裡，所以沒被刪。
+- 同一次也把 `>=` 換成 `>` 跑了：這次的輸出是 0 列，跑完後的表一樣 3 列。
+
+#### 4. 真的會出問題的「沒輸出」：空表
+
+表存在、但是空的，例如檢查時用 `dbt run --empty` 先建的空表：
+
+- max(last_ingested_at) 是 NULL，`>= NULL` 永遠不成立。每次都 0 列，表會一直是空的。
+- 所以第一次真的建置要加 `--full-refresh`：`is_incremental()` 變成 false，第 31–33 行整段不加，整張表從頭算。
+
+核對依據：2026-12-03 在測試庫用唯讀連線實跑上面的 SQL（只用 VALUES，不讀寫任何表），dbt 沒有跑；delete+insert 是用「先刪同 key、再插入」的 SELECT 模擬的，dbt 真正送的 SQL 見 11/17 那則。空表那點沒有實跑，依據是 NULL 比較的規則與 12/02 模式 A 檢查的紀錄。行號是 B 12/02 19:49 的存檔。本筆記不增加驗收完成數。
+
 ## 8. SQL：window function
 
 ### 主題重點
 
 - `lead(欄位) over (partition by 分組欄 order by 排序欄)`：在同一組裡照排序找「下一列」，把下一列這個欄位的值放到這一列的新欄位；沒有下一列就是 NULL，下一列本身不會被改。YouBike 用它算 mapping 的 `end_time`（有效期終點）：同一站下一組座標的起點。
+- `row_number() over (partition by 分組欄 order by 排序欄 desc)` ＋ 外面 `where rn = 1`：每組由新到舊編號，只留第 1 筆（最新的）。第 4 步模型用它讓每站每小時只留最新的觀測（見第 9 節）。
 
 ### 2026-12-01：`lead()`：把同一組下一列的值，放到這一列
 
@@ -4623,3 +4709,388 @@ tea   |  50 | 2026-01-01 00:00+08 | NULL                  ← 只在 tea 這組�
 - 12/01 定案：模型輸出的欄位名是 `start_time`、`end_time`（就是上面說的 `effective_from`、`effective_to`，Andrew 照自己的命名改），`mapping_version` 拿掉了：判斷某個小時用哪一版靠起訖時間就夠，站號＋`start_time` 也已經分得出每一版。
 
 核對依據：飲料例子 2026-11-30 在測試庫用 `VALUES` 實跑（唯讀，不讀寫任何表）；500104111、500106123 的時間來自 2026-12-01 和 2026-11-30 正式庫的唯讀查詢（500104111 舊座標 10/05 22:15～10/21 15:30、新座標 10/21 16:00 起）。
+
+## 9. SQL：join 與時間對齊
+
+### 主題重點
+
+- cross join：兩份清單每一列都互相配對，不比對任何條件，用來「開格子」。第 4 步用「氣象站 × 小時」開出每站每小時一格。
+- 時間骨架（time spine）：先用 `generate_series` 列出完整的時間，再把資料 left join 上去；沒資料的時間會留一列 NULL，看得出缺，不會整列消失。dbt_utils 的 `date_spine` 就是做這件事。
+- join 是一組一組比對：拿左邊一列跟右邊每一列比，條件成立才配在一起。清單的整體範圍（最早到最晚）只決定有哪些格子，不決定每筆資料放進哪一格；那要靠 `on` 後面的條件。
+- left join 的條件放 `on`：只決定右邊哪些列可以接進來，左邊每一列一定留著（接不到就 NULL）。放 `where`：不符合的整列刪掉。
+- 一對多兩個方向都會有：一格可以接到好幾筆，一筆也可以接進好幾格。要每格一列，就用 `row_number()` 由新到舊編號、外面留 `rn = 1`。
+- as-of join：取某個時間點以前最新的一筆，最多往前找多久（容忍值）。pandas 的 `merge_asof`（`direction='backward'`、`tolerance`）是同一個概念。容忍值是取捨：小一點資料比較新，但容易 NULL；大一點比較少 NULL，但可能拿到太舊的。
+- `distinct` 管整列：選出來的欄位全部一樣才算重複。PostgreSQL 的 `distinct on (欄)` 每個值只留一列，其他列丟掉。
+- 有效期表（SCD2）怎麼接：同一個 key 會有好幾版，每版 `[start_time, end_time)`；只比 key 會把每一版都接上（一對多）。要照時間挑一版：某一刻 t 用 `start_time <= t < end_time`；一整個小時取「小時結束前最後一刻」，寫成 `start_time < slot_hour＋1 小時 ≤ end_time`（`end_time` 是 NULL 當作還在用）。第 5 步 B 第 25、26 行就是這個（見 12/03 那則）。
+
+### 2026-12-02：第 4 步 `int_weather_station_hourly`：每站每小時一格，接這一小時內最新的觀測
+
+**一句話：** 先用 cross join 開出「氣象站 × 小時」的格子，每格 left join 同一站、這一小時內（slot_hour 到小時結束，兩端都算）的觀測，再用 `row_number()` 由新到舊編號，只留第 1 筆。
+
+問題（Andrew 12/02 在分出來的 session 依序問）：obs_hourly 在做什麼？hourly 沒有站號，怎麼知道是哪一站？hourly 的用處是？cross join 之後資料都一樣嗎？輸出還要符合 left join 條件嗎？時間範圍為什麼是往前 30 分到往後 60 分、90 分鐘怎麼來的？時間條件能不能拿掉？obs 加 distinct 能不能取代 distinct_stations？left join 能不能拆到下一個 CTE？
+
+#### 1. 模型的四個 CTE（12/02 15:04 的版本）
+
+| CTE（行號） | 做什麼 | 輸出欄位 |
+|---|---|---|
+| `hourly`（第 7–12 行） | 最早到最晚觀測的整點，每小時一列。所有站共用，所以不帶站號 | `slot_hour` |
+| `distinct_stations`（第 13–17 行） | 觀測裡出現過的氣象站，不重複 | `weather_station_id` |
+| `stations_X_hourly`（第 18–22 行） | 上面兩份 cross join：每站每小時一格 | `weather_station_id`、`slot_hour` |
+| `obs_hourly`（第 23–32 行） | 每格 left join 同一站、這一小時內的觀測（第 29–31 行），第 26 行由新到舊編號 | 加上觀測欄位、`rn` |
+
+最後第 36 行 `where rn = 1`：每格只留最新那筆，變成每站每小時剛好一列。
+
+- `hourly` 不帶站號是對的：站號從 `distinct_stations` 來，cross join 之後每一列同時有站號和小時。
+- `obs` 不能拿來取代 `distinct_stations`：obs 每個站有幾筆觀測就出現幾次（測試庫 1,752 列、876 站，每站 2 次）。直接拿 obs 當 cross join 左邊，格子會重複；最後 `rn = 1` 會把重複的收掉，所以結果剛好還是對的，但中間列數乘上每站的觀測筆數（例子裡 join 後 5 列變 15 列，真實資料一個月約 720 倍）。
+- 加 `distinct` 也沒用：`select distinct 站號, 觀測時間, ...` 管的是整列，每筆觀測時間都不同，一筆都不會少（見第 5 小節）。
+- 不想多一個 CTE，可以寫成 `from (select distinct weather_station_id from obs) s`。PostgreSQL 12 以後只用到一次的 CTE 會併進主查詢，兩種寫法執行起來一樣；寫成 CTE 是為了好讀。
+- left join 拆到下一個 CTE（Andrew 12/02 14:37 拆出 `stations_X_hourly`）時，`on` 的條件要跟著 left join 一起搬，`row_number()` 要放在 left join 那個 CTE 或更後面（排序用的觀測時間要 join 完才有）。
+
+#### 2. 一格一格比對（實跑）
+
+站 0 有 09:00、10:00 兩筆，站 1 只有 09:00 一筆。下面是 left join 之後、還沒留 `rn = 1` 之前：
+
+```sql
+with obs(weather_station_id, observe_time) as (
+    values ('0', timestamptz '2026-12-01 09:00+08'),
+           ('0', timestamptz '2026-12-01 10:00+08'),
+           ('1', timestamptz '2026-12-01 09:00+08')
+),
+hourly as (
+    select generate_series(date_trunc('hour', min(observe_time), 'UTC'),
+        date_trunc('hour', max(observe_time), 'UTC'), interval '1 hour') as slot_hour
+    from obs
+),
+distinct_stations as (
+    select distinct weather_station_id from obs
+),
+station_hours as (                     -- 就是模型裡的 stations_X_hourly
+    select s.weather_station_id, h.slot_hour
+    from distinct_stations s
+    cross join hourly h
+)
+select c.weather_station_id as c_station, c.slot_hour as c_slot_hour,
+       o.weather_station_id as o_station, o.observe_time as o_time,
+       row_number() over (partition by c.weather_station_id, c.slot_hour order by o.observe_time desc) as rn
+from station_hours c
+left join obs o
+    on o.weather_station_id = c.weather_station_id
+    and o.observe_time >= c.slot_hour
+    and o.observe_time <= c.slot_hour + interval '1 hour'
+order by c.weather_station_id, c.slot_hour, rn;
+```
+
+```text
+c_station | c_slot_hour | o_station | o_time | rn
+0         | 09:00       | 0         | 10:00  | 1    ← 一格接到兩筆，10:00 比較新
+0         | 09:00       | 0         | 09:00  | 2
+0         | 10:00       | 0         | 10:00  | 1    ← 站 0 的 10:00 同時接進兩格
+1         | 09:00       | 1         | 09:00  | 1    ← 站 1 的 09:00 不會接進站 0 的格子
+1         | 10:00       | NULL      | NULL   | 1    ← 接不到也留一列
+```
+
+- 第 29 行比站號、第 30–31 行比時間，比的都是「這一格」的站號和 slot_hour。站 1 的 09:00 時間也在 09:00～10:00 之間，但站號不是 0，不會接進 (0, 09:00)。
+- `hourly` 的範圍（第 9–10 行）只決定有哪些小時。把第 30–31 行拿掉，每格都會接到這站的全部觀測，第 26 行再挑最新的，每個小時都拿到這站最後一筆：X1 在 09:00～13:00 每小時一筆的例子，5 個小時全是 13:00。
+- 資料庫還是會拿每一組「格子 × 觀測」去比，只是條件不成立的組合不會出現在結果裡。
+
+#### 3. left join 的條件放 `on` 還是 `where`（實跑）
+
+```sql
+with customers(cid) as (values ('C1'), ('C2')),
+     orders(cid, amount) as (values ('C1', 500), ('C2', 50))
+select c.cid, o.amount
+from customers c
+left join orders o
+    on o.cid = c.cid
+    and o.amount >= 100        -- 條件放 on
+order by c.cid;
+```
+
+```text
+C1 | 500
+C2 | NULL      ← 訂單不符合，但 C2 這列還在
+```
+
+把 `and o.amount >= 100` 改成寫在 `where o.amount >= 100`：
+
+```text
+C1 | 500       ← C2 整列不見
+```
+
+模型的時間條件寫在 `on`（第 30–31 行），接不到觀測的格子（例如 C0A001 10:00，unit test expect 第 21 行）才會留下來；寫在 `where` 這格會消失。
+
+#### 4. 時間骨架：缺的時間留一列 NULL（實跑）
+
+```sql
+with sales(d, amount) as (
+    values (date '2026-01-05', 100),
+           (date '2026-01-07', 300)
+),
+days as (
+    select generate_series(min(d), max(d), interval '1 day')::date as d
+    from sales
+)
+select x.d, s.amount
+from days x
+left join sales s on s.d = x.d
+order by x.d;
+```
+
+```text
+2026-01-05 | 100
+2026-01-06 | NULL     ← 沒營業的那天也留一列
+2026-01-07 | 300
+```
+
+直接 `select d, amount from sales` 只有 01-05、01-07 兩列，看不出 01-06 缺了。`days` 就是模型的 `hourly`。小時如果直接從觀測取（每筆觀測取自己的整點），C0A001 就只有 09:00 一列，10:00 那列不會出現。
+
+#### 5. `distinct` 管整列（實跑）
+
+```sql
+with orders(customer_id, order_time, amount) as (
+    values ('C1', '09:00', 100),
+           ('C1', '10:00', 200),
+           ('C2', '09:00', 50)
+)
+select distinct customer_id, order_time, amount from orders order by 1, 2;
+```
+
+```text
+C1 | 09:00 | 100
+C1 | 10:00 | 200     ← C1 還是兩列：order_time 不同，整列就不一樣
+C2 | 09:00 | 50
+```
+
+```sql
+select distinct on (customer_id) customer_id, order_time, amount
+from orders order by customer_id, order_time desc;
+```
+
+```text
+C1 | 10:00 | 200     ← C1 只留一列，09:00 那筆被丟掉
+C2 | 09:00 | 50
+```
+
+用在 obs 上：`distinct` 一筆都不會少；`distinct on (weather_station_id)` 每站只剩一筆觀測，left join 只能配到那一筆，其他小時都會變 NULL。兩種都不能取代 `distinct_stations`。
+
+#### 6. 往回找多久：90 分鐘改成 60 分鐘
+
+- 90 分鐘是規格第 1309 行寫的工程預設（「待 Phase 4 實測校準」），不是推導出來的。12/01 照建議改時沿用，這個數字本身沒有另外討論過。
+- 每小時整點一筆的資料：小時結束那筆離小時結束 0 分、上一筆 60 分、再上一筆 120 分。所以往回 60～119 分鐘結果都一樣：缺一筆就用前一小時的，連缺兩筆就 NULL。
+- 測試庫真實觀測 1,752 筆全部落在整點（11/26 19:00、20:00），60 和 90 選到的一樣。Andrew 12/02 改成 60（第 30 行 `>= c.slot_hour`）：範圍就是這一小時，不用另外解釋往前多看的 30 分鐘。第 6 步正式收資料後，要再看有沒有不在整點的觀測。
+- 原本 90 分鐘時寫成 `slot_hour + interval '1 hour' - interval '90 minutes'`，跟 `slot_hour - interval '30 minutes'` 完全一樣；寫成前者只是讓「小時結束往回 90 分鐘」看得出來。
+
+換不同往回長度跑一次（A 缺 10:00 那筆；B 連 09:00、10:00 都缺；都看 09:00 那格，小時結束是 10:00）：
+
+```sql
+with readings(station, t) as (
+    values ('A', timestamp '2026-01-05 08:00'),
+           ('A', timestamp '2026-01-05 09:00'),   -- A：缺 10:00
+           ('B', timestamp '2026-01-05 08:00')    -- B：缺 09:00、10:00
+),
+cells(station, slot_hour) as (
+    values ('A', timestamp '2026-01-05 09:00'),
+           ('B', timestamp '2026-01-05 09:00')
+),
+lookbacks(minutes) as (values (30), (60), (90), (120))
+select c.station, l.minutes as lookback, max(r.t) as picked   -- max 取範圍內最新的，只是為了短；模型用 row_number()
+from cells c
+cross join lookbacks l
+left join readings r
+    on r.station = c.station
+    and r.t >= c.slot_hour + interval '1 hour' - l.minutes * interval '1 minute'
+    and r.t <= c.slot_hour + interval '1 hour'
+group by c.station, l.minutes
+order by c.station, l.minutes;
+```
+
+```text
+station | lookback | picked
+A       | 30       | NULL     ← 小時結束那筆一缺就 NULL
+A       | 60       | 09:00    ← 缺一筆，用前一小時的
+A       | 90       | 09:00
+A       | 120      | 09:00
+B       | 30       | NULL
+B       | 60       | NULL     ← 連缺兩筆就 NULL
+B       | 90       | NULL
+B       | 120      | 08:00    ← 往回 120 會拿到 2 小時前的
+```
+
+#### 7. 上限是小時結束；雨量是當天累積
+
+- 上限是小時結束（第 31 行）：09:00 那格代表 09:00～10:00，10:00 的讀數才包含這一小時發生的事；小時結束之後的觀測不拿。
+- 雨量欄是當天累積（`src/extract/weather_model.py` 第 27 行讀氣象署 O-A0001-001 的 `WeatherElement.Now.Precipitation`），單看一格看不出是不是這一小時下的，要跟前一小時比。要換成每小時雨量只能自己相減，但跨午夜歸零、缺測、沿用前一筆（相減得 0）、記號（數值是 NULL）都會減錯。規格第 1311 行：沒有可驗證的區間降水，就只留當天累積、不假稱小時雨量。
+- 跨午夜：台北 23:00 那格會用隔天 00:00 那筆，它的當天累積算哪一天，要看氣象署 00:00 的定義（還沒核對）。
+- 天氣讀數比單車快照晚（單車 09:00 那格是 09:00、09:30 的快照，配到 10:00 的天氣）：做報表沒問題；如果拿來預測，就等於用了未來的資料，要改成快照時間以前最新的一筆。
+
+相減會出錯的例子（手環「今日步數」也是每天從 0 開始累加，實跑）：
+
+```sql
+with steps(t, today_total) as (
+    values (timestamp '2026-01-05 21:00', 8000),
+           (timestamp '2026-01-05 23:00', 10000),   -- 22:00 那筆缺了
+           (timestamp '2026-01-06 00:00', 0),       -- 午夜歸零
+           (timestamp '2026-01-06 01:00', 0)
+)
+select t, today_total,
+       today_total - lag(today_total) over (order by t) as diff
+from steps
+order by t;
+```
+
+```text
+01-05 21:00 |  8000 | NULL
+01-05 23:00 | 10000 |   2000    ← 其實是 21:00～23:00 兩小時
+01-06 00:00 |     0 | -10000    ← 歸零造成的負數
+01-06 01:00 |     0 |      0
+```
+
+#### 8. 面試會怎麼問
+
+- LEFT JOIN 的條件放 ON 跟放 WHERE 差在哪？放 ON 保留左表每一列；放 WHERE 會把接不到的列刪掉，通常就等於變成 inner join。
+- 兩個不同頻率的時間序列怎麼對齊？as-of join：取時間點以前最新的一筆，加容忍值；SQL 用範圍條件加 `row_number()`，pandas 用 `merge_asof`。
+- 報表裡怎麼讓沒資料的時段看得到？time spine：先列出完整的時間，再 left join。
+- 當天累積雨量、帳戶餘額這種量能不能直接沿時間 SUM？不能；要先換成區間的量，或只在同一個時間點比較。
+
+核對依據：2026-12-02 範例都在測試庫用 `VALUES` 實跑（唯讀，不讀寫任何表）；真實觀測的筆數與分鐘分布來自同日測試庫 `public.weather_observation`、`dbt.stg_weather_observation` 的唯讀查詢；X1 拿掉時間條件、obs 當 cross join 左邊（5 列變 15 列）兩個結果也是同日實跑；模型行號是 12/02 15:04（助理代修第 27 行 CTE 名稱筆誤後）的版本。
+
+#### 補記：16:07 改成只留接到觀測的格子（inner join）
+
+- 12/02 16:07 Andrew 在另一個 session 問「int->mart 本身是一個過濾機制，但現在卻把垃圾也跟著帶過來了」，第 4 步改成 inner join：拿掉 `distinct_stations`、`stations_X_hourly`，`obs_hourly` 改成 `hourly join obs`，只留接到觀測的站×小時。上面第 1、4 點是 15:04 版的寫法。
+- 為什麼可以：mart 的列來自 `mart_station_hourly`，第 4 步的空格子本來就不會變成 mart 的列；天氣接不到時，mart 那列照留、天氣 NULL，由第 5 步的 left join 負責。（12/02 17:15 Andrew 改成不留 NULL：第 5 步兩個 join 都用 inner join，天氣接不到的小時不放；見 12/03 那則第 1 小節。）
+- 代價：缺測不再是看得到的一列，要查缺測改用 `not exists`。
+- 16:38 在測試庫實跑：unit test PASS；1,752 列＝876 站×2 小時，跟另寫的獨立查詢逐欄比對，兩邊差集都是 0。
+
+### 2026-12-03：第 5 步接 mapping：每個站點小時只接「這小時該用的那一版」（B 第 25、26 行）
+
+**一句話：** 搬過家的站在 mapping 有好幾列（每組座標一版）。B 第 24 行只比站號，會把這站的每一版都接上；第 25、26 行用 `start_time`、`end_time` 只留「這小時最後用到的那一版」，兩行連起來是 `start_time < slot_hour＋1 小時 ≤ end_time`（`end_time` 是 NULL 當作還在用）。
+
+問題（Andrew 12/03 依序問）：為什麼是 `start_time < slot_hour＋1h`、`end_time >= slot_hour＋1h`？start、end、slot_hour 之間的關係是？`slot_hour＋1h >= end_time > start_time` 這個設計的用意？已經用 weather_station_id 接過天氣，不就確定是這一站了？start/end 對不上，不是 mapping 那邊的問題嗎？這兩行到底是為了什麼目的寫的？
+
+#### 1. B 第 24–27 行各做什麼（12/02 19:49 存檔的行號）
+
+| 行 | 寫法 | 做什麼 |
+|---|---|---|
+| 24 | `join weather_mapping w on w.station_id = y.station_id` | 只比站號：這站在 mapping 有幾列，就接幾列 |
+| 25 | `and w.start_time < y.slot_hour + interval '1 hour'` | 這一版在這小時**結束以前**就開始了 |
+| 26 | `and (w.end_time is null or w.end_time >= y.slot_hour + interval '1 hour')` | 到這小時結束時，這一版還沒被換掉（NULL＝還在用） |
+| 27 | `join weather_hourly w1 on w1.weather_station_id = w.weather_station_id and y.slot_hour = w1.slot_hour` | 拿**這一列** mapping 的氣象站號，去找同一小時的天氣 |
+
+- 第 25、26 行的 `slot_hour` 是 `y.slot_hour`（YouBike 那邊）。第 27 行天氣那邊也有一個 `w1.slot_hour`，那是另一回事。
+- 兩個 join 都是 inner join（12/02 17:15 Andrew：「但我不想留下null,我只想把符合條件的放上去」）：接不到 mapping 版本或天氣的小時，就不放。
+- 第 25、26 行是 12/02 約 19:47 Andrew「不太懂，你幫我寫」之後由助理代寫的。
+
+#### 2. 三個時間各是什麼
+
+- **`y.slot_hour`**（YouBike，`mart_station_hourly`）：一列是一個站的一個小時。slot_hour 08:00 這列講的是 08:00 到 09:00 前這一格；格子結尾是 slot_hour＋1 小時。
+- **`w.start_time`、`w.end_time`**（`int_station_weather_mapping`）：一列是一版對應：從 `start_time` 起，這個 YouBike 站用這個氣象站，一直用到 `end_time`。`end_time` 那一刻已經換成下一版（左閉右開 `[start_time, end_time)`）；NULL＝到現在還在用。
+- slot_hour 是固定一小時的**格子**；start 到 end 是一段長短不一定的**期間**。兩邊來自不同的表，本來沒有關係，是 join 把它們配在一起。
+- 為什麼一站會有好幾列：mapping 是「每組座標一版」（`int_station_weather_mapping.sql` 第 2 行註解）。`start_time` 是這組座標第一次出現的 `slot_time`，`end_time` 是同一站下一組座標的 `start_time`（第 8 節 12/01 那則用 `lead` 算的）。站一搬家（座標變了），mapping 就多一列。
+
+#### 3. 目的：每個站點小時只接一列（最小例子，實跑）
+
+A 站 09:00 搬家，所以 mapping 有兩列。下面是 B 第 24–26 行的寫法；拿掉第 25、26 行就是「只有第 24 行」：
+
+```sql
+with youbike(station_id, slot_hour) as (      -- YouBike：A 站兩個小時，一小時一列
+    values ('A', timestamptz '2026-11-30 08:00+08'),
+           ('A', timestamptz '2026-11-30 09:00+08')
+),
+mapping(station_id, weather_station_id, start_time, end_time) as (   -- mapping：A 站 09:00 搬家，所以有兩列
+    values ('A', 'C0A001', timestamptz '2026-11-30 07:00+08', timestamptz '2026-11-30 09:00+08'),   -- 搬家前
+           ('A', 'C0A002', timestamptz '2026-11-30 09:00+08', null::timestamptz)                  -- 搬家後
+)
+select y.station_id, to_char(y.slot_hour, 'HH24:MI') as slot_hour, w.weather_station_id
+from youbike y
+join mapping w on w.station_id = y.station_id          -- B 第 24 行
+    and w.start_time < y.slot_hour + interval '1 hour'                             -- B 第 25 行
+    and (w.end_time is null or w.end_time >= y.slot_hour + interval '1 hour')      -- B 第 26 行
+order by 2, 3;
+```
+
+```text
+只有第 24 行（拿掉第 25、26 行）：
+A | 08:00 | C0A001
+A | 08:00 | C0A002   ← 09:00 才開始用的那一版也接上
+A | 09:00 | C0A001   ← 09:00 就換掉的那一版也接上
+A | 09:00 | C0A002
+加上第 25、26 行：
+A | 08:00 | C0A001   ← 08:00～09:00 還沒搬家
+A | 09:00 | C0A002   ← 09:00 已經搬了
+```
+
+沒有第 25、26 行，每個小時都會接到這站的每一版，一站一小時變好幾列。第 25、26 行就是用 start/end，把「不是這小時該用的那一列」去掉。
+
+#### 4. 規則：挑「這小時最後用到的那一版」（12/02 決定 ②）
+
+- 小時中間換版時，兩版都碰到這一格。例如 S1 在 08:35 從 C0A001 換成 C0A002：08:00 這格前 35 分鐘用 C0A001、後 25 分鐘用 C0A002。一列只能放一個氣象站，要挑一版；決定 ② 挑「這小時結束前最後一刻在用的那一版」。
+
+```text
+              07:00      08:00      09:00      10:00
+              |          |          |          |
+S1 08:00                 [==========)                slot_hour 08:00 這格
+S1 09:00                            [==========)     slot_hour 09:00 這格
+C0A001        [================)                     start 07:00，end 08:35
+C0A002                         [==================>  start 08:35，end null（還在用）
+                                   ^          ^      每格結束前的最後一刻
+```
+
+從 `^` 往上看，兩格的最後一刻都落在 C0A002 上，所以兩格都用 C0A002。實跑：只有第 24 行是 4 列；加上第 25、26 行剩 08:00、09:00 各一列，都是 C0A002。
+
+- 推導：某一刻 t 在用的版本是 `start_time <= t < end_time`（第 8 節 12/01 那則第 4 小節）。t 取「slot_hour＋1 小時的前一瞬間」；資料庫時間的最小單位是微秒，08:00 這格就是 08:59:59.999999。
+  - 已經開始：`start_time <= 08:59:59.999999`，等於 `start_time < 09:00` → 第 25 行。
+  - 還沒結束：`08:59:59.999999 < end_time`，等於 `end_time >= 09:00` → 第 26 行。
+  - 連起來：`start_time < slot_hour＋1 小時 ≤ end_time`，slot_hour＋1 小時夾在中間。改成跟格子結尾比，就不用寫 .999999。
+- 實跑對照（500101002 的兩版：C0A001 07:00～09:00、C0A002 09:00 起）：「最後一刻在用嗎」跟第 25、26 行，每一列結果都一樣。
+
+| slot_hour | 最後一刻 | 版本 | start_time | end_time | 最後一刻在用嗎 | 第 25、26 行 |
+|---|---|---|---|---|---|---|
+| 08:00 | 08:59:59.999999 | C0A001 | 07:00 | 09:00 | ✓ | ✓ |
+| 08:00 | 08:59:59.999999 | C0A002 | 09:00 | null | ✗ | ✗ |
+| 09:00 | 09:59:59.999999 | C0A001 | 07:00 | 09:00 | ✗ | ✗ |
+| 09:00 | 09:59:59.999999 | C0A002 | 09:00 | null | ✓ | ✓ |
+
+#### 5. 邊界：為什麼是 `<` 和 `>=`（實跑）
+
+用 C 的 test（一）的資料（小時：C 第 23、25、26 行；mapping：C 第 29–31 行），換寫法看每個站點小時接到幾版：
+
+| 寫法 | 500101001 08:00 | 500101002 08:00 | 500101002 09:00 |
+|---|---|---|---|
+| B 第 25、26 行 | 1 | 1 | 1 |
+| 第 25 行改 `<=` | 1 | **2**：09:00 才開始的 C0A002 也接上 | 1 |
+| 第 26 行改 `>` | 1 | **0**：09:00 結束的 C0A001 被排除 | 1 |
+| 改看小時開始那一刻（`start_time <= slot_hour`，而且 `end_time` 是 NULL 或 `slot_hour < end_time`） | **0**：08:35 才有第一版 | 1 | 1 |
+
+- `<` 不能寫 `<=`：剛好在小時結束那一刻才開始的版本屬於下一小時，這小時一刻都沒用到。
+- `>=` 不能寫 `>`：剛好在小時結束那一刻結束的版本，一直用到這小時最後一刻，它就是這小時最後用到的那一版。
+- inner join 下，2 是同一站同一小時兩列，0 是整列不見。
+
+#### 6. 為什麼看小時結束、不看小時開始
+
+- 12/02 決定 ② 時查過測試庫：1,828 站裡有 1,809 站第一次出現不在整點（1,807 站在 :35、2 站在 :30）。這種站的第一版從 :35 才開始，看小時開始那一刻還沒有任何一版，第一個小時就配不到氣象站，inner join 下整列不見（上表最後一列）；看小時結束，它已經有版本了。
+- 測試庫 4 次搬遷都在整點，這種情況兩種看法結果一樣。
+
+#### 7. 容易誤會的地方（Andrew 12/03 問過的）
+
+- 「`slot_hour＋1h >= end_time > start_time`」：方向反了。夾在中間的是 slot_hour＋1h：`start_time < slot_hour＋1h ≤ end_time`。
+- 「`start_time < slot_hour＋1h` 表示這格開始以前站就在了」：是這格**結束**以前就開始了，08:35 才出現的站也符合。
+- 「這兩行是在確認這小時沒搬家」：不是。08:35 搬家的站，08:00 這格照樣留下，用的是搬家後那一版；這兩行是在好幾版裡挑一版。
+- 「已經用 weather_station_id 接過天氣，不就確定是這一站了？」：weather_station_id 是從 mapping 那一列帶過來、拿去查天氣的鑰匙，不是另外拿來核對的。mapping 給幾列，第 27 行就查幾次，只要那小時有觀測就都查得到；兩版是同一個氣象站時，查到的是同一筆天氣，但還是兩列。
+  - 測試庫真資料（12/03 唯讀查）：4 個站搬過家、各兩版，搬家前後的氣象站都沒變（500104031、500104111 是 C0A770，500106123 是 CAAH60，500107050 是 C0AH70）。只有第 24 行：56,592 列；加上第 25、26 行：56,468 列，跟 `mart_station_hourly` 一樣，一站一小時一列。差的 124 列是這 4 站的小時重複。
+  - 搬家後換了氣象站的話（正式庫可能發生；C 的 test（一）500101002 從 C0A001 換到 C0A002 就是這種），那兩列的天氣還會不一樣。
+- 「start/end 對不上，不是 mapping 那邊的問題嗎？」：不是錯。同一站有好幾列，是 mapping 刻意留下的歷史（SCD2），start/end 標每一版從什麼時候用到什麼時候。mapping 不知道別人要查哪個小時，只有 B 知道這一列的 slot_hour，所以由用的一方照時間挑一版：歷史留在表裡，用的時候照時間挑，是有效期表的標準用法。
+  - 如果不想讓 B 處理時間，就要改 mapping，每站只留最新一版；代價是搬家前的小時也會用搬家後的氣象站。
+
+#### 8. unit test 怎麼抓（C 的 test（一））
+
+- C 第 8 行：500101001 第一版 08:35 才開始，08:00 那格仍要配到 C0A001（看小時開始那一刻會配不到）。
+- C 第 10、11 行：500101002 在 09:00 整點從 C0A001 搬到 C0A002，08:00 那格要留在 C0A001（第 25 行寫成 `<=` 或第 26 行寫成 `>` 都會錯），09:00 那格要用 C0A002；只用站號接 mapping，每小時會變兩列。
+- 期望 3 列在 C 第 39–41 行。第 5 小節是同樣的資料單獨跑條件，不是跑 dbt unit test。
+
+#### 9. 面試會怎麼問
+
+- 有效期表（SCD2，每版有 valid_from、valid_to）怎麼跟事實表 join？point-in-time join：`valid_from <= 事件時間 < valid_to`（valid_to 是 NULL 當作無限）。用左閉右開，交界那一刻只屬於一版，不會重複也不會漏。
+- 事實是一段時間（例如一小時），不是一個時間點時怎麼挑版本？先定一個代表時間點（開始、結束，或佔最久的那一版），再套上面的條件。這裡取結束（最後用到的那一版），寫成 `valid_from < 區間結束 ≤ valid_to`。
+- join 之後列數變多怎麼查？先查右表在 join key 上是不是唯一（例如 mapping 同一站有幾列）；一對多就要加條件挑掉多的，最後驗證粒度（一站一小時一列）。
+
+核對依據：第 3、4、5 小節的例子 2026-12-03 在測試庫用 `VALUES` 實跑（唯讀，不讀寫任何表）；第 7 小節的列數是同日測試庫 `dbt.int_station_weather_mapping`、`dbt.mart_station_hourly` 的唯讀查詢；第 6 小節的站數來自 `docs/platform_spec.md` 12/02 決定 ② 的紀錄；B 的行號是 12/02 19:49 的存檔，C 的行號是 12/02 17:17 改寫後的版本。
