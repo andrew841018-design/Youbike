@@ -62,11 +62,18 @@ def store_weather_observation(conn, raw_id):
                   station.Temperature,station.Temperature_code,station.Humidity,station.Humidity_code,
                   station.WindSpeed,station.WindSpeed_code,station.Pressure,station.Pressure_code,
                   station.RainfallDailyCumulative,station.RainfallDailyCumulative_code))
-
-        
-if __name__ == "__main__":
-    dsn = get_env_variable("YOUBIKE_TEST_DATABASE_URL")
+def ingest_weather(dsn=None):
+    if dsn is None:
+        dsn = get_env_variable("YOUBIKE_DATABASE_URL")
     body = extract_weather()
     with psycopg.connect(dsn,autocommit = True) as conn:
         id = store_raw(body,conn)
         store_weather_observation(conn,id)
+    return id
+
+
+        
+if __name__ == "__main__":
+    dsn = get_env_variable("YOUBIKE_TEST_DATABASE_URL")
+    ingest_weather(dsn)
+

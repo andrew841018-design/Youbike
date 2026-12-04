@@ -1,4 +1,4 @@
-{{ config(tags=['weather']) }}
+{{ config(tags=['weather'], materialized='table') }}
 -- 每個 YouBike 站的每組座標是一版 mapping：start_time 是這組座標第一次出現的 slot_time，end_time 是同一站下一組座標的 start_time（最新一版是 NULL，代表還在用）
 -- 已知限制：站搬回舊座標時，搬回去之後那段會算進中間那一版（正式庫 10/05–11/30 沒發生過）
 with nearest as(
