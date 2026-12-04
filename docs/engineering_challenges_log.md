@@ -2157,6 +2157,9 @@ same object: False
 - dbt 失敗不會變成 Python 的例外，只會回傳結束碼 1：`subprocess.run` 預設不 raise（加 `check=True` 才會），D19 用 `assert returncode != 0` 加上錯誤訊息確認；正式環境由 Airflow 看結束碼，把 task 標成 failed。
 - 中斷安全靠交易加 watermark：mart 自己記上次寫到哪（最大的 `last_ingested_at`），整批寫入在同一個交易、最後才 COMMIT，中斷就整批不算、watermark 不動，下次從同一個位置重做；每列各自 commit 會讓 watermark 跳過還沒寫的舊列。delete+insert 管的是另一件事：mart 一小時一列、資料每半小時一批，同一站同一小時會被重寫，先刪再寫才不會變兩列。
 - watermark 已經是最新（這次沒有新資料）時，incremental 這次幾乎沒輸出，但表不會被清掉：SELECT 的結果只是「這次要換的那一批」，delete+insert 只刪表裡跟這批同 key 的列，再插入這批。用 `>=` 時，剛好等於 watermark 的列會再輸出一次，刪掉再插回一樣的內容；用 `>` 就是 0 列。真的會一直沒輸出的是空表：max 是 NULL，`>= NULL` 永遠不成立，所以第一次真的建置要加 `--full-refresh`（2026-12-03）。
+- 兩個來源、兩個排程寫同一張下游表時（B），不用「比最大值」，改成「比版本」：每個來源的載入時間各存一欄，增量時用 `not exists` 到 `{{this}}` 找站號、小時、兩個版本都一樣的列，找不到才重算。不怕晚 commit；代價是每輪要跟整張表比（見 12/04 那則）。
+- view、table、incremental 都是 dbt 的建法，不是資料類型：view 只存 SELECT、被查才算，上游被重建時會被 `drop … cascade` 連帶刪掉，所以讀它的模型要跟它在同一次執行裡建；table 每次整張重建；incremental 也是真的表，只換新的或變了的列，SQL 的欄位改了要 `--full-refresh`。nearest、mapping 的上游在另一輪重建，12/04 改成 table（見 12/04 那則）。
+- yml 的 `description`：替 model 和欄位寫給人看的說明，dbt 解析時讀進 manifest，`dbt docs` 看得到；只寫看名字會誤解、或意思跟上游不一樣的欄位，用白話加例子；它不檢查任何東西（欄位名寫錯也不報錯，要檢查用 contract／test），而 yml 一寫壞整個專案都解析失敗（見本節 12/04「yml 的 description」那則）。
 
 ### 2026-11-10：sources.yml 是做什麼的，以及資料庫、schema、表三層名字
 
@@ -4575,6 +4578,8 @@ where last_ingested_at >= (select max(last_ingested_at) from {{this}})
 
 如果上次的 watermark 已經是最晚的（這次沒有新資料），這個 model 不就沒輸出了？
 
+（12/03 23:15 起 B 改成比版本，12/04 也拿掉了 `last_ingested_at`，B 已經不用這種寫法，見 12/04 那則。這則講的道理仍適用 `mart_station_hourly.sql` 第 9–11 行。）
+
 **一句話：** 會幾乎沒輸出，但這是正常的，表不會被清掉。沒有新資料，本來就沒東西要更新。
 
 #### 1. 輸出是「這一批」，不是整張表
@@ -4643,6 +4648,391 @@ order by which, station_id, slot_hour;
 - 所以第一次真的建置要加 `--full-refresh`：`is_incremental()` 變成 false，第 31–33 行整段不加，整張表從頭算。
 
 核對依據：2026-12-03 在測試庫用唯讀連線實跑上面的 SQL（只用 VALUES，不讀寫任何表），dbt 沒有跑；delete+insert 是用「先刪同 key、再插入」的 SELECT 模擬的，dbt 真正送的 SQL 見 11/17 那則。空表那點沒有實跑，依據是 NULL 比較的規則與 12/02 模式 A 檢查的紀錄。行號是 B 12/02 19:49 的存檔。本筆記不增加驗收完成數。
+
+### 2026-12-04：載入時間怎麼設計：YouBike、天氣、B（ingested_at、last_ingested_at、兩個版本欄）
+
+**一句話：** 每一列資料都記著「它什麼時候被寫進資料庫」（`ingested_at`，載入時間）。下游的 incremental 模型靠它找「哪些格子要重算」：YouBike 的 mart 用「比最大值」，只重算載入時間 ≥ 上次最大值的格子；B 有 YouBike、天氣兩個來源，改成「比版本」，兩個來源的載入時間各存一欄，跟 B 上次記的一模一樣就不重算，有一個不同（或 B 還沒有這格）就重算。
+
+問題（Andrew 12/04）：「幫我把last_ingested_at這部分的設計（weather&youbike...)詳細寫入筆記，記得要清楚，因為我非常不熟」。
+
+#### 1. 先分清楚幾個名詞
+
+| 名詞 | 意思 | 例子 |
+|---|---|---|
+| 資料本身的時間 | 這筆資料描述的是哪個時刻 | `slot_time`（YouBike 採樣時間）、`observe_time`（氣象觀測時間） |
+| `ingested_at`（載入時間） | 這一列被寫進資料庫的時間 | 12/03 14:30 那輪，14:33:14 寫進測試庫 |
+| `last_ingested_at` | 一格裡有好幾列時，取最晚的載入時間 | 同一站同一小時有 :00、:30 兩輪，取 :30 那輪的 |
+| watermark（水位線） | 下游表記住「上次處理到哪個載入時間」，下次只拿 ≥ 它的 | `mart_station_hourly` 裡最大的 `last_ingested_at` |
+| 版本 | 把載入時間當成版本號：內容一變，載入時間就跟著變 | B 的 `youbike_last_ingested_at`、`weather_ingested_at` |
+
+為什麼看載入時間、不看資料本身的時間：補跑、重播的舊資料，資料時間很舊，載入時間卻是新的；用資料時間篩，它永遠不會被選到，而且不會報錯（見 11/17「incremental 怎麼運作、watermark 是什麼」那則）。
+
+#### 2. 載入時間怎麼來：資料庫在寫入當下自動填
+
+- `response` 和 `weather_observation` 的 `ingested_at` 預設值都是 `now()`（12/04 查過測試庫和正式庫）。INSERT 沒給這一欄時，資料庫自己填。
+- `now()` 是**交易開始**的時間，不是 commit 的時間。同一個交易裡寫的每一列，時間都一樣。
+- 所以同一輪的列，載入時間完全相同（12/04 實查）：
+  - YouBike：測試庫 12/03 14:30 那輪 1,826 站，`ingested_at` 只有一個值（14:33:14.258820）；正式庫最新一輪也是 1,826 站、一個值。`src/extract/youbike.py` 第 31 行 `with psycopg.connect(dsn) as conn:` 預設不自動 commit，整輪寫完、離開 `with` 才 commit，所以整輪是同一個交易。
+  - 天氣：測試庫 12/03 14:00 的觀測 876 站，一個值（14:33:17.580362）；正式庫最新的 12/04 11:00 也是 876 站、一個值。`src/extract/weather.py` 第 34 行 `with conn.transaction():` 把 876 站包在同一個交易。
+- 內容會不會變、載入時間會不會跟著變：
+  - YouBike：同一個 slot 寫過就不改（`youbike.py` 第 40–50 行：已經有的站內容一樣就跳過，不一樣就報錯）。一個小時的「YouBike 版本」只會在這小時多一輪（:30 那輪）或重播時變。
+  - 天氣：同一站、同一個觀測時間又抓到一次時（第 44 行 `ON CONFLICT`），只有官方發布時間比較新才更新，而且更新時把 `ingested_at` 改成新的 `now()`（第 59、60 行）。發布時間沒比較新就整列不動，載入時間也不變。
+
+#### 3. 一路往下傳：每一層的載入時間
+
+| 層 | 檔案（行號） | 欄位 | 怎麼算 |
+|---|---|---|---|
+| YouBike 來源 | `response` 表 | `ingested_at` | 寫入時資料庫填 `now()` |
+| staging | `stg_youbike_snapshot.sql` 第 2 行 | `ingested_at` | 原封不動帶過來 |
+| intermediate | `int_station_hourly_availability.sql` 第 4 行 | `last_ingested_at` | `max(ingested_at)`：同站同小時取最晚那輪 |
+| YouBike mart | `mart_station_hourly.sql` 第 7 行 | `last_ingested_at` | 帶過來；第 9–11 行拿它當 watermark |
+| 天氣來源 | `weather_observation` 表 | `ingested_at` | 新的一列填 `now()`；發布時間較新時改成新的 `now()` |
+| staging | `stg_weather_observation.sql` 第 4 行 | `ingested_at` | 原封不動 |
+| intermediate | `int_weather_station_hourly.sql` 第 4、16、24 行 | `ingested_at` | 這格挑到的那筆觀測（第 26 行 `rn = 1`，這小時內最新一筆）的載入時間 |
+| B | `mart_station_hourly_youbike_merge.sql` 第 22 行 | `youbike_last_ingested_at`、`weather_ingested_at` | 兩個來源的版本分開存 |
+| B | 同檔第 32–40 行 | （增量條件） | 比版本：`not exists` |
+
+#### 4. YouBike 這段：`mart_station_hourly` 用「比最大值」
+
+`mart_station_hourly.sql` 第 9–11 行：只拿 `last_ingested_at` ≥ mart 裡最大值的格子來重算；第 3、4 行的 delete+insert 用站號＋小時把舊的那一列換掉。
+
+最小例子（實跑）：S1 每 30 分鐘一輪，10:30 那輪剛寫進來；跑之前，mart 裡最大的 `last_ingested_at` 是 10:00 那輪的 10:00:06。
+
+```sql
+with response(station_id, slot_time, ingested_at) as (   -- 像 response：每輪一列；ingested_at 是那輪寫進資料庫的時間
+    values ('S1', timestamptz '2026-11-30 09:00+08', timestamptz '2026-11-30 09:00:05+08'),
+           ('S1', timestamptz '2026-11-30 09:30+08', timestamptz '2026-11-30 09:30:04+08'),
+           ('S1', timestamptz '2026-11-30 10:00+08', timestamptz '2026-11-30 10:00:06+08'),
+           ('S1', timestamptz '2026-11-30 10:30+08', timestamptz '2026-11-30 10:30:05+08')   -- 10:30 這輪剛寫進來
+),
+hourly as (                                               -- 像 int_station_hourly_availability 第 1–6 行：同站同小時取最晚的載入時間
+    select station_id, date_trunc('hour', slot_time) as slot_hour, max(ingested_at) as last_ingested_at
+    from response
+    group by station_id, date_trunc('hour', slot_time)
+),
+mart_now(max_last_ingested_at) as (                       -- 10:30 這輪建置之前，mart 裡最大的 last_ingested_at（10:00 那輪留下的）
+    values (timestamptz '2026-11-30 10:00:06+08')
+)
+select to_char(slot_hour, 'HH24:MI') as slot_hour,
+       to_char(last_ingested_at, 'HH24:MI:SS') as last_ingested_at,
+       last_ingested_at >= max_last_ingested_at as recomputed     -- 像 mart_station_hourly 第 11 行
+from hourly, mart_now
+order by 1;
+```
+
+```text
+slot_hour | last_ingested_at | recomputed
+09:00     | 09:30:04         | F    ← 比 10:00:06 舊，不重算，mart 裡那列不動
+10:00     | 10:30:05         | T    ← 10:30 那輪進來，整個 10 點重算
+```
+
+- 10:00 那格本來只有 10:00 那輪；10:30 那輪進來後，最晚的載入時間變成 10:30:05，所以重算。重算時是 10:00、10:30 兩輪一起算整個小時（平均、最大、最小都要兩輪一起算）。
+- 跑完後 mart 裡最大值變成 10:30:05，下一輪從這裡開始比。
+- 為什麼 YouBike 用「比最大值」不會漏：只有一個 DAG 在寫，而且一次只跑一輪（`dags/youbike_realtime.py` 第 29 行 `max_active_runs=1`），每輪先載入、commit，再建 mart（第 52 行 `fetch >> build`）。下一輪的交易一定在上一輪建完之後才開始，所以新的一批載入時間一定比 mart 裡的最大值晚。
+- `>=` 會讓剛好等於最大值的那批再算一次，表不會變；空表時最大值是 NULL，一列都不會進，第一次要 `--full-refresh`（都見上面 12/03 那則）。
+
+#### 5. 天氣這段：「天氣版本」什麼時候會變
+
+`int_weather_station_hourly` 每格挑「這小時內最新的一筆觀測」，這格的天氣版本＝那筆觀測的載入時間。會變的情況：
+
+1. 這小時有更新的觀測進來。整點那筆同時算前後兩格（第 14 行註解），例如 12:00 那筆進來後，11:00 那格改挑 12:00 那筆，版本就變成 12:00 那筆的載入時間。
+2. 同一筆觀測被官方重新發布，發布時間比較新：`weather.py` 第 59、60 行把載入時間改成新的 `now()`。
+3. 再抓到一模一樣的發布：不更新，版本不變。
+
+#### 6. B 為什麼不能沿用「比最大值」
+
+B 有兩個來源、兩個排程：YouBike 由 `youbike_realtime_dag` 每 :00、:30 抓並建 `mart_station_hourly`；照 12/03 20:13 的決定，天氣由 `dags/youbike_weather.py` 每小時 :20 抓，接著建 B。兩個 DAG 各寫各的，「新的一批載入時間一定比較晚」這件事就不成立了。
+
+改過的經過：
+
+| 時間 | B 怎麼找要重算的格子 | 問題 |
+|---|---|---|
+| 12/02 決定 ③ | 存一欄 `last_ingested_at = greatest(兩個載入時間)`，≥ B 裡的最大值 | 晚 commit 的那批會被永遠跳過（見下表） |
+| 12/03 17:25 | 同上，但往前多抓 1 小時（≥ 最大值 − 1 小時） | 只補得到 1 小時內的；Andrew：「-1h這方法留有很大的錯誤空間」 |
+| 12/03 23:15 | Andrew「改成此版本」：兩個載入時間分開存，用 `not exists` 比 | 現在的做法 |
+| 12/04 11:45 | Andrew 刪掉 `greatest` 那欄 | 只剩兩個版本欄 |
+
+晚 commit 為什麼會被跳過（示意，沒有實跑）：
+
+| 時間 | 發生什麼 |
+|---|---|
+| 11:19:50 | 某一批（例如重試拖到 :20 前後的 YouBike）開始寫入。`now()` 是交易開始的時間，這批的載入時間就定為 11:19:50 |
+| 11:20:05 | 另一批寫入並 commit，載入時間 11:20:05 |
+| 11:20:30 | B 建置：看得到 11:20:05 那批，看不到 11:19:50 那批（還沒 commit，別的連線看不到）。B 裡的最大值變成 11:20:05 |
+| 11:20:40 | 11:19:50 那批 commit |
+| 下一輪 | 比最大值：11:19:50 < 11:20:05，永遠不會被選到。比版本：跟 B 記的不同，照樣重算 |
+
+#### 7. B 現在怎麼做：比版本（not exists）
+
+B 第 32–40 行（12/04 11:49 的存檔）：merge 算出來的每一格，到 B 自己現在那張表（`{{this}}`）找「站號、小時、YouBike 版本、天氣版本」四個都一樣的列：
+
+- **找得到：** 這格跟上次算的時候用的是同一批資料，不輸出、不重算。
+- **找不到：** B 還沒有這格，或兩個版本至少有一個變了，就輸出；第 4、5 行的 delete+insert 用站號＋小時把舊的那列換掉。
+
+三個重點：
+
+- **比的是「一不一樣」，不是「誰比較新」：** 晚 commit 的那批不管時間多早，只要跟 B 記的版本不同，就會被重算。
+- **兩個版本要分開存：** 只存一欄 `greatest` 的話，YouBike 版本變了、但天氣版本比它新時，`greatest` 前後一樣，會漏（下面例子的 c）。
+- **一定要比站號：** 同一輪的站版本全部一樣（第 2 節），只比小時和版本的話，別站同一小時的列會擋到這一站（下面例子的 d）。
+
+另外，B 是空表時 `not exists` 一列都找不到，全部輸出；不會像比最大值那樣，遇到空表就一列都不進。
+
+最小例子（實跑）：B 上次跑完有 4 列，這次 merge 算出 5 格，用四種寫法看各挑出哪幾格。正確答案是 b、c、d；a、e 沒變，不用重算。
+
+```sql
+with b_now(station_id, slot_hour, youbike_last_ingested_at, weather_ingested_at) as (   -- 像 {{this}}：B 上次跑完的樣子
+    values ('S1', time '08:00', time '08:30', time '09:20'),
+           ('S1', time '09:00', time '09:30', time '10:20'),
+           ('S1', time '10:00', time '10:00', time '10:20'),
+           ('S2', time '11:00', time '11:00', time '11:20')
+),
+merge(case_no, station_id, slot_hour, youbike_last_ingested_at, weather_ingested_at) as (   -- 像 B 的 merge：這次重新算出來的
+    values ('a', 'S1', time '08:00', time '08:30', time '09:20'),   -- 兩個版本都沒變
+           ('b', 'S1', time '09:00', time '09:30', time '11:19'),   -- 天氣版本變了，但新版本比 B 裡最大的 11:20 早（晚 commit）
+           ('c', 'S1', time '10:00', time '10:15', time '10:20'),   -- YouBike 版本變了，天氣版本比它新
+           ('d', 'S1', time '11:00', time '11:00', time '11:20'),   -- B 還沒有這格；B 裡有 S2 同一小時、版本一樣的列
+           ('e', 'S2', time '11:00', time '11:00', time '11:20')    -- 兩個版本都沒變
+)
+select m.case_no, m.station_id, to_char(m.slot_hour, 'HH24:MI') as slot_hour,
+       to_char(m.youbike_last_ingested_at, 'HH24:MI') as youbike_ver,
+       to_char(m.weather_ingested_at, 'HH24:MI') as weather_ver,
+       -- 方法 1：比最大值（12/02 的做法：一欄 greatest，>= B 裡最大的）
+       greatest(m.youbike_last_ingested_at, m.weather_ingested_at)
+           >= (select max(greatest(t.youbike_last_ingested_at, t.weather_ingested_at)) from b_now t) as m1_max,
+       -- 方法 2：比版本，但只存一欄 greatest
+       not exists (select 1 from b_now t
+                   where t.station_id = m.station_id and t.slot_hour = m.slot_hour
+                     and greatest(t.youbike_last_ingested_at, t.weather_ingested_at)
+                       = greatest(m.youbike_last_ingested_at, m.weather_ingested_at)) as m2_one_col,
+       -- 方法 3：比兩個版本，但漏比 station_id
+       not exists (select 1 from b_now t
+                   where t.slot_hour = m.slot_hour
+                     and t.youbike_last_ingested_at = m.youbike_last_ingested_at
+                     and t.weather_ingested_at = m.weather_ingested_at) as m3_no_station,
+       -- 方法 4：B 現在的寫法（站、小時、兩個版本都比）
+       not exists (select 1 from b_now t
+                   where t.station_id = m.station_id and t.slot_hour = m.slot_hour
+                     and t.youbike_last_ingested_at = m.youbike_last_ingested_at
+                     and t.weather_ingested_at = m.weather_ingested_at) as m4_b_now
+from merge m
+order by m.case_no;
+```
+
+輸出（✓＝這次會重算）：
+
+| 格 | 情況 | 方法 1 比最大值 | 方法 2 只存一欄 greatest | 方法 3 漏比站號 | 方法 4 B 現在 |
+|---|---|---|---|---|---|
+| a | 兩個版本都沒變 | ✗ | ✗ | ✗ | ✗ |
+| b | 天氣版本變了，但比 B 裡最大的 11:20 早 | ✗ 漏 | ✓ | ✓ | ✓ |
+| c | YouBike 版本變了，天氣版本比它新 | ✗ 漏 | ✗ 漏 | ✓ | ✓ |
+| d | B 還沒有這格（B 裡有 S2 同一小時、版本一樣） | ✓ | ✓ | ✗ 漏 | ✓ |
+| e | 兩個版本都沒變（S2） | ✓（多算一次，結果一樣） | ✗ | ✗ | ✗ |
+
+只有方法 4 剛好挑出 b、c、d。C 的 test（二）`new_or_changed_versions_reprocessed`（第 55 行起）用的也是這幾種情況。
+
+#### 8. 代價與限制
+
+- **每輪都整個重算：** B 第 7–18 行的 CTE 沒有時間條件，每輪先把整個 join 算一遍，再對 B 整張表做一次 anti-join（`not exists`）。資料越多越慢，要少讀得等 D54 的索引。
+- **版本只追資料、不追算法：** 改了 B 或上游的算法（例如 mapping 的條件），兩個版本都不會變，B 不會自己重算，要另外 `--full-refresh`。
+- **mapping 換到別的氣象站時，不一定會重算：** 同一次抓取的 876 站載入時間一樣（第 2 節），新配到的站那格挑到的觀測如果來自同一次抓取，天氣版本跟原本相同，B 不知道換了站；挑到另一次抓取的觀測時才會重算。
+- **NULL 比不出相等：** `=` 遇到 NULL 不成立，哪個版本是 NULL，那格每輪都會被當成「變了」重算。目前兩個版本都不會是 NULL：正式庫兩張來源表的 `ingested_at` 都是 NOT NULL；測試庫 `response` 這一欄允許 NULL（9/29 決定：在那之前寫進來的舊資料留 NULL），那些小時沒有天氣，不會進 B。
+- **B 的欄位改了要 `--full-refresh`：** dbt 增量是照表現在的欄位插入，舊表還留著被拿掉的欄位（例如 12/04 拿掉的 `last_ingested_at`）就會失敗（12/04 11:47 那次檢查的提醒）。
+
+#### 9. 面試會怎麼問
+
+- **incremental 模型怎麼找要重算的列？** watermark（比最大值）只讀新的，便宜，但前提是「新的一定比較晚」；比版本（change detection：anti-join 或比 hash）不怕晚到、晚 commit，代價是每次要跟整張表比。
+- **watermark 為什麼用寫入時間，不用事件時間？** 事件時間舊的資料可能很晚才寫進來（補跑、重播），用事件時間篩會永遠漏掉它。
+- **兩個來源、兩個排程寫同一張下游表，watermark 會出什麼問題？** 交易開始比 commit 早，晚 commit 那批的時間可能比 watermark 舊而被跳過。解法有三種：往前多抓一段（要猜多長）、只讓一個流程寫、改成比版本。
+
+核對依據：
+- 第 2 節的預設值與「同一輪一個載入時間」：2026-12-04 在測試庫、正式庫唯讀查詢。
+- 第 4、7 節的例子：2026-12-04 在測試庫用 `VALUES` 實跑（唯讀，不讀寫任何表）。
+- 第 6 節的晚 commit 時間表：示意，沒有實跑。
+- 改過的經過與限制：來自 `docs/platform_spec.md` 12/02–12/04 的紀錄。
+- 行號：B 是 12/04 11:49 的存檔，C 是 12/04 11:12 的存檔，其他檔照 12/04 當時的版本。本筆記不增加驗收完成數。
+
+### 2026-12-04：view、table、incremental 怎麼選；view 會被上游的重建連帶刪掉；專案裡的 view 要不要改 table
+
+問題（Andrew 12/04）：「3,4為什麼要改成table?」「那什麼情況適合用view?」「incremental是一種資料類型？所以類似table可以隨時查到？」「為什麼hourly這種資料用view?我以為他更像是table(就是我要知道特定時間段時可以回來查）」「你掃我的code base判斷一下是不是有某些view可以改成table，然後view/table/incremental的差異，幫我寫入筆記」
+
+結論：**view、table、incremental 都是 dbt 的「建法」（materialization），不是資料類型。** view 只存一段 SELECT，被查的時候才算；table 和 incremental 在資料庫裡都是真的表，差在 dbt 每次怎麼更新：table 整張重建，incremental 只換新的或變了的列。view 和 table 的基本差別見 2026-11-12 那則（有實測），incremental 怎麼找新資料見 2026-11-17 那則；這則補三種一起比、view 會被連帶刪掉、怎麼選，以及專案裡的 view 要不要改。
+
+#### 1. 三種一起比
+
+| | view | table | incremental |
+|---|---|---|---|
+| 資料庫裡是什麼 | VIEW，只存 SELECT 的文字 | 真的表（BASE TABLE） | 真的表（BASE TABLE） |
+| 可以隨時回來查某一段時間嗎 | 可以，查的當下從來源重算（來源表的歷史要還在） | 可以，讀存好的列 | 可以，讀存好的列 |
+| dbt 每次怎麼建 | 建新的 view，舊的改名移開，新的改成正式名字，最後 `drop … cascade` 舊的 | 整段 SELECT 跑完存成新表，再換掉舊表 | 第一次跟 table 一樣；之後只跑 `{% if is_incremental() %}` 那段選出的列，換進原本的表（B 用 delete+insert） |
+| 資料多新 | 永遠最新 | 停在上次 build | 停在上次 build，每次只補新的或變了的 |
+| 上游的 view 被重建時 | 會被 cascade 一起刪掉 | 不受影響 | 不受影響 |
+| SQL 的欄位改了 | 下次 build 就照新的 | 下次 build 就照新的 | 表結構不會自己改，要 `--full-refresh` |
+| 誰付計算成本 | 每個查它的人 | 每次 build 全部重算 | 每次 build 只算新的（前提是過濾條件真的讓它少讀） |
+| 佔空間 | 幾乎不佔 | 每一列都存 | 每一列都存 |
+
+正式庫 12/04 查 `information_schema.tables`：`mart_station_hourly`、B（`mart_station_hourly_youbike_merge`）是 `BASE TABLE`；`stg_youbike_snapshot`、`stg_weather_observation`、`int_station_hourly_availability`、`int_weather_station_hourly` 是 `VIEW`。12/04 中午也用唯讀連線查了 `int_weather_station_hourly`（view）12/04 08:00–11:00 這段，三個小時各 876 站，view 一樣可以回來查任何一段時間。
+
+#### 2. view 會被上游的重建連帶刪掉（實測）
+
+dbt 重建 view 的步驟在 dbt-core 的 `materializations/models/view.sql`：先建 `__dbt_tmp`，第 52 行把舊的改名成 `__dbt_backup`，第 55 行把新的改成正式名字，第 66 行刪掉 backup；刪的語法在 `relations/view/drop.sql` 第 13 行：`drop view if exists … cascade`。PostgreSQL 的 view 認的是「建它的時候用的那個物件」，舊的被 cascade 刪掉時，建在它上面的 view 跟著被刪；用它建出來的 table 已經把結果存成資料，不受影響。
+
+測試庫的暫存 schema 實跑（`stg` 像 `stg_youbike_snapshot`；`child_view`、`child_table` 像改之前、改之後的 nearest、mapping）：
+
+```text
+## before: child_table=TABLE, child_view=VIEW, src=TABLE, stg=VIEW
+## rebuild stg the way dbt does it
+   create view stg__dbt_tmp as select id, v from src
+   alter view stg rename to stg__dbt_backup
+   alter view stg__dbt_tmp rename to stg
+   drop view if exists stg__dbt_backup cascade
+   NOTICE: drop cascades to view notes_cascade_demo.child_view
+## after:  child_table=TABLE, src=TABLE, stg=VIEW
+## select from child_table: [(1, 20), (2, 40)]
+## select from child_view: UndefinedTable - relation "notes_cascade_demo.child_view" does not exist
+```
+
+- 重建 `stg` 之後，`child_view` 不見了，查它報 `relation … does not exist`；`child_table` 還在，資料也在。
+- 同一次 dbt 執行裡，上游重建完會接著重建下游的 view，所以平常看不出來；**上游和下游不在同一次執行裡建**時，下游的 view 就會消失，直到下次它自己被建。
+- **放回 YouBike：** `int_station_weather_nearest`、`int_station_weather_mapping` 原本是 view，建在 `stg_youbike_snapshot` 上。`stg_youbike_snapshot` 每 :00、:30 由 YouBike 那輪重建，nearest、mapping 卻在 :20 由氣象 DAG 讀。12/04 11:30 那輪跑完，11:47 查正式庫這兩個已經不存在。所以照 2026-12-03 約 20:13 的決定，12/04 改成 table。
+
+#### 3. incremental 改欄位要 full refresh
+
+- dbt-core `materializations/models/incremental/incremental.sql` 第 15 行：`on_schema_change` 沒設時是 `ignore`；第 55–57 行：這時插入用的是**正式庫那張表現在的欄位**。
+- SQL 少一欄（12/04 B 拿掉 `last_ingested_at`）：表還有那欄、SQL 沒有，下一次增量插入就失敗。SQL 多一欄：表沒有那欄，新欄位被默默丟掉，不會報錯。
+- 改了 incremental 的欄位或算法，要 `dbt run --select 模型 --full-refresh` 重建一次。用 `run` 不用 `build`：`build` 會先跑 unit test，用到 `this` 的 test 從資料庫現在那張表讀欄位，表還是舊欄位時會報 `Invalid column name`。
+
+#### 4. 怎麼選
+
+適合 view：
+1. 讀它的模型跟它在同一次 dbt 執行裡建：上游重建、把它刪掉的那一刻，同一次執行會馬上把它建回來。
+2. 只會被讀一兩次，或計算很簡單（只是選欄位、改名、轉型）。
+3. 要永遠最新，又不想另外排程更新它。
+4. 不想佔空間。
+
+改 table：計算重又會被反覆讀（例如之後給 Metabase 查）；上游跟它不在同一次執行裡建；要一份固定的結果、不跟著來源變。
+
+改 incremental：資料大、每次只想處理新的或變了的列（`mart_station_hourly`、B）。
+
+業界常見：staging 用 view，mart 用 table 或 incremental。
+
+#### 5. 專案裡的 view 要不要改 table（12/04 掃 `dbt/models`）
+
+| 模型 | 誰讀它、在哪一輪 | 判斷 |
+|---|---|---|
+| `stg_youbike_snapshot` | `int_station_hourly_availability`（:00/:30 同一輪）；nearest、mapping（:20） | 不改。只選欄位；改成 table 等於每半小時把 `response`（12/03 約 537 萬列、1.7 GB）整張複製一份到 WD_BLACK。nearest、mapping 已經是 table，它被重建也刪不到它們 |
+| `stg_weather_observation` | nearest、`int_weather_station_hourly`（:20 同一輪） | 不改。只選欄位，資料小 |
+| `int_station_hourly_availability` | `mart_station_hourly`（:00/:30 同一輪） | 不改成 table：下面的效能問題，改 table 解決不了 |
+| `int_weather_station_hourly` | B（:20 同一輪） | 現在不改：天氣資料小。它每次被讀都把全部觀測重排一次，累積幾個月後會變重，到時改 incremental |
+
+**順帶發現的效能問題（改 table 解決不了）：** `mart_station_hourly` 的增量條件 `last_ingested_at >= (select max(last_ingested_at) from {{this}})` 套在小時統計**分組之後**（`last_ingested_at` 是 `max(ingested_at)`）。測試庫 `EXPLAIN`：
+
+```text
+HashAggregate  (cost=3574.97..3738.82 rows=2185 width=57)
+  Group Key: response.station_id, date_trunc('hour'::text, response.slot_time, 'UTC'::text)
+  Filter: (max(response.ingested_at) >= (now() - '01:00:00'::interval))
+  ->  Seq Scan on response  (cost=0.00..2100.28 rows=65542 width=33)
+```
+
+`Filter` 在 `HashAggregate` 裡，`Seq Scan on response` 沒有任何條件：每次都先把 `response` 整張讀完分組，最後才丟掉舊的小時。所以 :00、:30 那輪每次都掃整張 `response`；把 int 改成 table 一樣要整張算。要省得在分組**之前**先過濾（只算有新資料的那幾個小時），跟 D54 的索引一起處理。
+
+#### 6. 面試怎麼問
+
+- 「dbt 的 materialization 怎麼選？」→ 看被讀幾次、計算成本、要多新、上游是不是同一次建；staging 用 view，mart 用 table 或 incremental。
+- 「incremental 模型加了一個欄位，跑完表裡卻沒有，為什麼？」→ `on_schema_change` 預設 `ignore`；要 `--full-refresh`，或設 `append_new_columns`、`sync_all_columns`。
+- 「下游的 view 為什麼突然不見？」→ 上游被重建時用 `drop … cascade` 刪舊的，建在舊物件上的 view 一起被刪；讓它們在同一次執行裡建，或改成 table。
+
+核對依據：2026-12-04 實查。dbt-core 1.12.6 安裝檔（`Youbike/.venv-dbt`）的 `view.sql`、`view/drop.sql`、`incremental.sql`；第 2 小節在測試庫的暫存 schema `notes_cascade_demo` 實跑，跑完已刪除；正式庫的物件類型、11:47 nearest 與 mapping 不存在、`int_weather_station_hourly` 那段查詢，都用唯讀連線；`EXPLAIN` 在測試庫跑（`dbt.int_station_hourly_availability`，資料比正式庫少，計畫的形狀一樣）。
+
+### 2026-12-04：yml 的 `description`：替 model 和欄位寫白話說明（B 的 yml）
+
+起因：D27 驗收要「不把 nearest 當精確站點天氣」，所以 B 的 yml（`dbt/models/marts/mart_station_hourly_youbike_merge.yml`）要寫說明。Andrew 12/04 請助理整份代寫，看完說「太饒口，你descrption用白話文一點寫」，17:33 換成現在的白話版；同時要求把這個用法補進筆記。
+
+#### 1. description 是什麼
+
+- 寫給「用資料的人」看的說明，放在 model 的 yml 裡：
+  - `models:` 底下的 `- name:` 對到 model 的檔名（不含 `.sql`）。
+  - 同一層的 `description:` 是整張表的說明。
+  - `columns:` 底下每個 `- name:` 對到一個欄位，它的 `description:` 是那一欄的說明。
+- dbt 解析專案時把它讀進 `target/manifest.json`；`dbt docs generate` 產生的文件網站、之後接 BI 時看到的說明，都從這裡來。
+- 它**不會改變 SQL 跑出來的結果，也不檢查任何東西**。檢查是 contract、data test、unit test 的工作（見本節 11/12「dbt 的 yml 怎麼對上 SQL、檢查在哪一層發生」那則）。
+- 想讓資料庫裡也看得到，可以設 `persist_docs`，把說明寫成資料庫的註解（這個專案還沒用）。
+
+#### 2. B 現在的寫法（第 1–14 行）
+
+```yaml
+models:
+  - name: mart_station_hourly_youbike_merge
+    description: "每個 YouBike 站、每小時一筆，加上附近的天氣。天氣是 20 公里內最近的氣象站量的，不是站點本身的天氣。沒配到氣象站、或那小時沒有天氣，就不會有這筆。"
+    columns:
+      - name: weather_station_id
+        description: "用的是哪個氣象站：離站點最近、20 公里內的那一站。站點搬家後，可能換成別的站。"
+      - name: observe_time
+        description: "天氣是幾點量的。8 點那筆用 9 點的觀測，也就是那小時結束時量的。最新那一小時（例如 9 點）還沒有 10 點的觀測，先用 9 點的，抓到 10 點的後再更新。"
+      - name: rainfall_daily_cumulative
+        description: "當天到這個時間為止累積的雨量，不是這一小時下的雨，不能每小時相加。官方 0 點那筆其實是前一天的總雨量，所以會出現在前一天 23 點那筆。沒有數字時看 rainfall_code。"
+      - name: youbike_last_ingested_at
+        description: "這一小時的 YouBike 資料最後一次存進資料庫的時間，不是 YouBike 站更新的時間。這個時間變了，下次更新會重算這筆。"
+      - name: weather_ingested_at
+        description: "這筆天氣存進資料庫的時間，不是觀測時間；官方重發同一筆觀測時也會變。這個時間變了，下次更新會重算這筆。"
+```
+
+- 第 3 行：整張表的說明。
+- 第 5–14 行：五個欄位的說明，順序照 B 的 SELECT（`observe_time` 接在 `weather_station_id` 後面）。
+
+#### 3. 哪些欄位要寫
+
+只寫「**看名字會誤解、或意思跟上游不一樣**」的欄位。名字就說清楚、意思跟上游一樣的欄位不寫，寫了只是把名字再講一遍。
+
+| 欄位 | 不寫會被誤解成 | 實際意思（12/04 查過的證據） |
+|---|---|---|
+| `weather_station_id` | 這個 YouBike 站自己的氣象站 | 那小時結束時，站點座標 20 km 內最近的氣象站；D27 的「不把 nearest 當精確站點天氣」要寫的就是這欄。 |
+| `observe_time` | 跟 `slot_hour` 同一個時間 | slot_hour＋1 小時；正式庫 B 裡定案的小時全部差 1 小時，只有最新那小時差 0。 |
+| `rainfall_daily_cumulative` | 這一小時的雨量，可以加總 | 當天累積到那個時間的雨量；`weather_observation` 裡有一站 22:00、23:00、00:00 都是 1.5，01:00 歸 0，00:00 那筆是前一天的總量。 |
+| `youbike_last_ingested_at`、`weather_ingested_at` | 觀測時間或資料時間 | 增量用的版本（存進資料庫的時間），不是業務時間。 |
+
+沒寫的：`station_id`、`slot_hour`、六個車數欄原樣來自 `mart_station_hourly`；`temperature`、`humidity`、`wind_speed`、`pressure`、`rainfall_code` 原樣來自 `weather_observation`。業界的 dbt 文件也一樣：在意思被改變或容易誤解的那一層寫，沿用的欄位寫在上游一次就好。
+
+#### 4. 寫的時候要注意
+
+- **白話加例子：** 「8 點那筆用 9 點的觀測」比「第 H 小時用 H+1:00 的觀測」好懂（12/04 Andrew：「太饒口」）。
+- **字串用雙引號包起來**，裡面有冒號（例如 9:00）也沒關係；太長想分行可以用 `>`，幾行會接成一段（見下面範例）。
+- **`name` 要跟真的欄位名一樣：** 沒有 contract 時，寫錯名字 dbt 不會報錯，也不會警告，說明就掛在一個不存在的欄位上。12/04 在副本實跑：yml 多列一個 SQL 沒有的 `not_in_the_sql`，`dbt parse` 照樣成功，manifest 裡多出這個欄位。
+- **要 dbt 檢查欄位名稱和型別，要加 contract**（像 `mart_station_hourly.yml` 第 4–7 行）；B 這次不加，12/04 決定等 D56 Metabase 指標字典再定。
+- **yml 是整個 dbt 專案一起解析的：** 任何一個 yml 寫壞（例如 `- name:` 後面空著、縮排錯），三個 DAG 的 dbt 都會停。所以 `dbt/` 的存檔要避開正式排程讀檔的時間（:00、:30，以及 :20、:23、:50 前後 3 分鐘）。
+- **兩個人改同一個檔：** 編輯器沒重新載入就存檔，會把對方的修改蓋掉；12/04 17:15 就這樣蓋掉了 17:14 寫進去的 `observe_time`。改之前先重新載入。
+
+#### 5. 範例（實跑，不同情境）
+
+貨車×小時接最近的路況感測器，放在助理 scratchpad 的 dbt 副本裡（`models/examples/mart_van_hourly_traffic.yml`），不在專案裡：
+
+```yaml
+models:
+  - name: mart_van_hourly_traffic
+    description: >
+      One row per van per hour. Traffic comes from the nearest road sensor within 5 km
+      of the van's depot, not from the road the van actually drove on.
+      Row H uses the sensor reading taken at H+1:00, so the newest hour is provisional
+      until the next reading is loaded (about 20 minutes past each hour).
+    meta:
+      grain: "van_id, slot_hour"
+    columns:
+      - name: sensor_id
+        description: "Nearest road sensor within 5 km of the depot (not the van's own route)."
+```
+
+`dbt ls --select mart_van_hourly_traffic --output json --output-keys "name description meta"` 的輸出（節錄）：
+
+```text
+{"name": "mart_van_hourly_traffic", "description": "One row per van per hour. Traffic comes from the nearest road sensor within 5 km of the van's depot, ... (about 20 minutes past each hour).\n", "meta": {"grain": "van_id, slot_hour"}}
+```
+
+`>` 把四行接成一段（最後多一個換行）；`meta` 放給程式讀的東西（例如 grain），人看的意思還是寫在 `description`。
+
+#### 6. 面試會怎麼問
+
+- 你的 dbt 專案怎麼做資料字典？哪些欄位會寫說明，為什麼？
+- `description`、contract、test 差在哪？哪一個會擋下錯的資料？
+- 欄位說明怎麼讓用資料的人看到？（`dbt docs`；`persist_docs` 寫成資料庫的註解）
 
 ## 8. SQL：window function
 

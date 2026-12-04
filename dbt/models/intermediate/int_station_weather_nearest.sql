@@ -1,4 +1,4 @@
-{{ config(tags=['weather']) }}
+{{ config(tags=['weather'], materialized='table') }}
 -- 每組 YouBike 站點座標（站號＋經緯度）配 20 km 內最近的氣象站；同距離選站號小的；配不到：氣象站 NULL、unmatched
 with youbike_station as (
     select distinct station_id, latitude, longitude
