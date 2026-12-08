@@ -52,3 +52,21 @@ sources:
           - name: rainfall_daily_cumulative
           - name: rainfall_code
           - name: ingested_at
+  - name: calendar
+    schema: public
+    tables:
+      - name: calendar
+        columns:
+          - name: id
+          - name: year
+          - name: sha_256
+          - name: body
+          - name: ingested_at
+          - name: source_url
+      - name: calendar_day
+        columns:
+          - name: raw_id
+          - name: is_day_off
+          - name: local_date
+          - name: ingested_at
+          - name: note

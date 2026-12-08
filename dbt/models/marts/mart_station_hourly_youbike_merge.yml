@@ -3,12 +3,6 @@ models:
     description: "每個 YouBike 站、每小時一筆，加上附近的天氣。天氣是 20 公里內最近的氣象站量的，不是站點本身的天氣。沒配到氣象站、或那小時沒有天氣，就不會有這筆。"
     columns:
       - name: weather_station_id
-        description: "用的是哪個氣象站：離站點最近、20 公里內的那一站。站點搬家後，可能換成別的站。"
+        description: "用的是哪個氣象站：離站點最近、20 公里內的那一站。"
       - name: observe_time
-        description: "天氣是幾點量的。8 點那筆用 9 點的觀測，也就是那小時結束時量的。最新那一小時（例如 9 點）還沒有 10 點的觀測，先用 9 點的，抓到 10 點的後再更新。"
-      - name: rainfall_daily_cumulative
-        description: "當天到這個時間為止累積的雨量，不是這一小時下的雨，不能每小時相加。官方 0 點那筆其實是前一天的總雨量，所以會出現在前一天 23 點那筆。沒有數字時看 rainfall_code。"
-      - name: youbike_last_ingested_at
-        description: "這一小時的 YouBike 資料最後一次存進資料庫的時間，不是 YouBike 站更新的時間。這個時間變了，下次更新會重算這筆。"
-      - name: weather_ingested_at
-        description: "這筆天氣存進資料庫的時間，不是觀測時間；官方重發同一筆觀測時也會變。這個時間變了，下次更新會重算這筆。"
+        description: "這筆天氣是幾點量的。例：8 點這筆（8 點到 9 點）用 9 點量的天氣；9 點的資料還沒進來前，先暫時用 8 點的，進來後就換成 9 點的。"

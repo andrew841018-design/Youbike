@@ -1,6 +1,4 @@
-import requests
 import psycopg
-from time import monotonic
 from zoneinfo import ZoneInfo
 from datetime import datetime as DateTime,timezone,timedelta
 from src.source_id import Source
@@ -9,6 +7,7 @@ from src.extract.youbike_model import YoubikeStations
 import logging
 import uuid
 from json import loads
+from src.extract.http_download import download
 import argparse
 
 def parse_station(station):
@@ -86,8 +85,6 @@ def extract_youbike(retry_count=0,url="https://tcgbusfs.blob.core.windows.net/do
     batch_id = str(uuid.uuid4())
     budget_second = 30
     size_limit = 5*1024*1024
-    download_start = monotonic()
-    buffer = bytearray()
     finish_sql_cmd = "UPDATE run_status SET status = %s, finished_at = now(), duration = now() - started_at,inserted_count = %s, skipped_count = %s, retry_count = %s WHERE run_id = %s"
     fail_sql_cmd = "UPDATE run_status SET status = %s, finished_at = now(), duration = now() - started_at, error_code = %s, inserted_count = %s, skipped_count = %s, retry_count = %s WHERE run_id = %s"
     with psycopg.connect(get_env_variable("YOUBIKE_DATABASE_URL"), autocommit=True) as conn:
@@ -119,16 +116,7 @@ def extract_youbike(retry_count=0,url="https://tcgbusfs.blob.core.windows.net/do
                         logger.warning(f"Failed to release advisory lock for slot {slot_key}.")
                         raise RuntimeError(f"Failed to release advisory lock for slot {slot_key}")
                     return
-            with requests.get(url,stream=True,timeout=(5,10)) as response:#5秒連線逾時，10秒下載逾時
-                if response.status_code != 200:
-                    raise requests.HTTPError(f"Request failed with status code: {response.status_code}", response=response)
-                for chunk in response.iter_content(chunk_size=1024*64):
-                    if len(buffer)+len(chunk)>size_limit:
-                        raise ValueError("Response size limit exceeded")
-                    if monotonic()-download_start>=budget_second:
-                        raise TimeoutError("Time limit exceeded")
-                    buffer.extend(chunk)
-                body = bytes(buffer)
+            body = download(url, budget_second, size_limit, timeout=(5,10))#5秒連線逾時，10秒下載逾時
             with conn.cursor() as cursor:
                 cursor.execute("INSERT INTO raw_bytes (body,slot_time,batch_id) VALUES (%s,%s,%s)", (body,slot_time,batch_id))
                 inserted_count, skipped_count = load_youbike(batch_id)

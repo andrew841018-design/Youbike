@@ -1,6 +1,6 @@
 selectors:
   - name: default_build
-    description: "平常的 dbt build／test：全部都跑，但排除標了 monthly、weather 的模型和測試"
+    description: "平常的 dbt build／test：全部都跑，但排除標了 monthly、weather、calendar 的模型和測試"
     default: true
     definition:
       union:
@@ -11,3 +11,5 @@ selectors:
               value: monthly
             - method: tag
               value: weather
+            - method: tag
+              value: calendar

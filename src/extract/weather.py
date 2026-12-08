@@ -1,25 +1,13 @@
-import requests
 import psycopg
-from time import monotonic
 from config import get_env_variable
+from src.extract.http_download import download
 from src.extract.weather_model import Weather_Response
     
 def extract_weather(url="https://cwaopendata.s3.ap-northeast-1.amazonaws.com/Observation/O-A0001-001.json"):
     size_limit = 10*1024*1024
-    download_start = monotonic()
     budget_second = 30
-    buffer = bytearray()
-    with requests.get(url,stream=True,timeout=(5,30)) as response:#5秒連線逾時，30秒讀取逾時
-        if response.status_code != 200:
-            raise requests.HTTPError(f"Request failed with status code: {response.status_code}", response=response)
-        for chunk in response.iter_content(chunk_size=1024*64):
-            if len(buffer)+len(chunk)>size_limit:
-                raise ValueError("Response size limit exceeded")
-            if monotonic()-download_start>=budget_second:
-                raise TimeoutError("Time limit exceeded")
-            buffer.extend(chunk)
-        body = bytes(buffer)
-    return body
+    body = download(url, budget_second, size_limit)
+    return body 
 
 def store_raw(body,conn):
     row = conn.execute("insert into weather(body) values (%s) returning id",(body,)).fetchone()

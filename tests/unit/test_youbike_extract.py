@@ -38,7 +38,7 @@ def http_200_response(monkeypatch):
     response = MagicMock()
     response.status_code = 200
     response.__enter__.return_value = response
-    monkeypatch.setattr("src.extract.youbike.requests.get", lambda *args, **kwargs: response)
+    monkeypatch.setattr("src.extract.http_download.requests.get", lambda *args, **kwargs: response)
     return response
 
 
@@ -62,7 +62,7 @@ def test_response_size_limit(test_dsn, http_200_response):
 def test_stream_time_budget(test_dsn, http_200_response, monkeypatch):
     http_200_response.iter_content.return_value = [b"x"]
     # The product sees 31 seconds elapsed without making the test wait.
-    monkeypatch.setattr("src.extract.youbike.monotonic", MagicMock(side_effect=[0, 31]))
+    monkeypatch.setattr("src.extract.http_download.monotonic", MagicMock(side_effect=[0, 31]))
     with pytest.raises(TimeoutError, match=r"^Time limit exceeded$"):
         extract_youbike()
 

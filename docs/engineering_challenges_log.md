@@ -6,6 +6,8 @@
 
 整理說明（2026-11-23）：同一個問題分散在幾則的，合併成一則：標題用最早的日期，併進來的那幾則在小標題標「（日期 補）」，原本的小節降一級；完全重複的句子刪掉，改成指向保留的那一處。
 
+整理說明（2026-12-04）：Andrew 要求把對話重點寫進筆記、去掉重複。12/03「watermark 已經是最新時」併進 11/17「incremental 怎麼運作」那則；12/04「view、table、incremental 怎麼選」併進 11/12「view 和 table 差在哪」那則，兩張比較表合成一張；放錯節的條目搬回對應的節（11/26 三則 Pydantic 到第 6 節、11/27 fixture scope 到第 3 節，`id`／`raw_id` 與 `ON CONFLICT` 兩則到新的第 10 節）。新概念能補進原本那則的就補（小標題標「12-04 補」），找不到對應的才開新的一則。
+
 ## 目錄
 
 - 1. 環境設定與 import
@@ -17,6 +19,7 @@
 - 7. dbt
 - 8. SQL：window function
 - 9. SQL：join 與時間對齊
+- 10. SQL：寫入、key 與版本
 
 ## 1. 環境設定與 import
 
@@ -25,6 +28,8 @@
 - `monkeypatch.setenv` 只負責設定環境變數；`NO_PROXY` 是逗號分隔的免代理名單，Requests 讀到後對名單內的目的地直接連線，本機測試伺服器就靠它不走代理。
 - `from config import ...` 找不找得到，看程式怎麼啟動：在 `Youbike` 根目錄用 `-m` 啟動，`sys.path` 第一個就是根目錄；用檔案路徑跑時，第一個是那個檔案所在的資料夾。
 - 引用路徑一律從根目錄寫起（`from src.source_id import Source`）；兩個檔案不要在最上面互相 `from ... import` 對方。
+- 撞名也可能反過來：自己的檔名跟 Python 內建模組同名（例如 `calendar.py`），用檔案路徑跑時會蓋掉內建的那個，`import requests` 就失敗；檔名要避開內建模組（2026-12-04）。
+- 連線字串有兩種格式：SQLAlchemy／Airflow 用 `postgresql+psycopg2://…`，psycopg（libpq）只認 `postgresql://…`；給錯格式時，錯誤訊息會把整串連同密碼印出來，所以只印例外的類別名稱（2026-12-04）。
 
 ### 2026-09-26：setenv、NO_PROXY 與 Requests 的分工
 
@@ -162,12 +167,28 @@ ModuleNotFoundError: No module named 'helper'
 1. **路徑一律從根目錄寫起：** `youbike.py` 雖然在 `src/extract/` 裡，也要寫 `from src.source_id import Source`，不能只寫 `from source_id import Source`。
 2. **兩個檔案不要在最上面互相 `from ... import` 對方：** 會因為循環引用出現 `ImportError`。`config.py` 沒有引用專案裡的其他檔案，所以沒有這個問題。
 3. **編輯器的「執行檔案」按鈕通常用檔案路徑跑：** 子資料夾裡的檔案會出現 `No module named ...`，改在終端機用 `-m` 執行。
-4. **撞名：** 清單前面如果有別的 `config` 模組，會先被找到。2026-11-04 查過 `.venv` 和 Airflow 環境都沒有。
+4. **撞名：** 清單前面如果有別的 `config` 模組，會先被找到。2026-11-04 查過 `.venv` 和 Airflow 環境都沒有。反過來也會發生：自己的檔名跟 Python 內建模組同名，用檔案路徑跑時，資料夾裡的檔會蓋掉內建的那個。2026-12-04 實測：資料夾裡放一個空的 `calendar.py`，`import requests` 就失敗（`cannot import name 'timegm' from 'calendar'`，`requests` 間接用到內建的 `calendar`），所以任務 8 的日曆程式叫 `office_calendar.py`。
 5. **專案變大後：** 常見做法是把專案安裝成套件，或在 pytest 設定搜尋路徑，從哪裡執行都可以。目前不用改。
 
 一句話記法：import 找檔案靠的是啟動時的 `sys.path`；在 `Youbike` 根目錄用 `-m` 啟動，就能用「根目錄起算的路徑」引用任何檔案。
 
 核對依據：兩個範例都在本機 Youbike/.venv（Python 3.9.6）實跑，`<root>` 是範例資料夾。專案入口的說法依 `dags/youbike_realtime.py` 第 5–6 行，以及 2026-11-04 的實跑結果（`python src/schedule_reconciliation.py` 出現 `No module named 'src'`，改用 `-m` 可以）。本筆記不增加驗收完成數。
+
+### 2026-12-04：連線字串的兩種格式；格式給錯時，錯誤訊息會把整串（含密碼）印出來
+
+**一句話：** SQLAlchemy 和 Airflow 用的連線字串長這樣：`postgresql+psycopg2://使用者:密碼@主機:埠/資料庫`；psycopg（底下是 libpq）只認 `postgresql://…` 或 `key=value` 的寫法。把前者直接交給 `psycopg.connect`，會報 `ProgrammingError: missing "=" after "…" in connection info string`，引號裡就是整串連線字串，密碼也在裡面。
+
+起因（12/04 檢查）：助理用 psycopg 唯讀查 Airflow 的 metadata DB，`.env` 的 `AIRFLOW_METADATA_DATABASE_URL` 是 SQLAlchemy 格式。第一次連線失敗，錯誤訊息把整串印在助理的工具輸出裡（沒寫進檔案、沒送出去）；助理過濾輸出的條件只擋 `postgres://`，沒擋到 `postgresql+psycopg2://`。
+
+做法：
+
+- 換掉開頭再連：`url.replace('postgresql+psycopg2://', 'postgresql://', 1)`。
+- 連線失敗時只印例外的類別名稱（`type(ex).__name__`），不印整個訊息。
+- 過濾輸出要涵蓋所有寫法：`postgres://`、`postgresql://`、`postgresql+psycopg2://`，以及 `:密碼@` 這種樣子。
+
+面試會問：連線字串和密碼怎麼管？怎麼避免 log 或錯誤訊息把秘密印出來？
+
+核對依據：2026-12-04 檢查時實際發生；錯誤訊息是 psycopg 3 的 `conninfo_to_dict`。本筆記不增加驗收完成數。
 
 ## 2. Python 語法
 
@@ -176,6 +197,8 @@ ModuleNotFoundError: No module named 'helper'
 - `*args` 收沒寫名字的值（tuple），`**kwargs` 收寫了名字的值（dict）；兩者都是傳值，差別在呼叫時有沒有寫參數名稱。
 - `@classmethod` 的 `cls` 是呼叫它的那個類別，由 Python 自動傳入，不是關鍵字，也不用自己建立。
 - 同一個 `*` 有兩種位置：寫在 `def` 的參數（`def run_dbt(*extra)`）是「收」，把呼叫時多給的值收成 tuple；寫在清單裡（`[..., *extra]`）是「攤」，把 tuple 的每一項依序放進清單。
+- CSV 開頭的 BOM：Excel 或政府開放資料常存成 UTF-8 帶 BOM，用 `utf-8` 解碼時第一個欄名會多一個看不見的 `\ufeff`，用欄名找就對不上；改用 `utf-8-sig` 解碼（2026-12-04，任務 8 的日曆檔就是這樣）。
+- `datetime.date` 物件內建 `.year`、`.month`、`.day` 三個屬性和 `.isoweekday()` 方法（星期一是 1）；字串 `"20261010"` 沒有這些，要先轉成 `date` 才能用（2026-12-08，辦公日曆模型第 54 行）。
 
 ### 2026-09-26：`*args`、`**kwargs` 與傳入參數的方式；`*` 在清單裡攤開
 
@@ -303,14 +326,85 @@ print(Counter.add_one())
 
 接續繼承的完整可執行例及逐步說明見 [D11 引導第5節](d11_function_guide.md)。本筆記不代表 Andrew 已獨立掌握，不增加 D11 驗收完成數；Counter 範例已獨立執行核對 1、2。
 
+### 2026-12-04：CSV 開頭的 BOM：用 `utf-8-sig` 解碼
+
+**一句話：** 有些 CSV 在檔案最前面多了 3 個看不見的位元組（BOM，`EF BB BF`）。用 `utf-8` 解碼，第一個欄名會變成 `\ufeff西元日期`，用名字找欄位就找不到；用 `utf-8-sig` 解碼會把它拿掉，沒有 BOM 的檔也照常讀。
+
+最小例子（實跑，庫存表）：
+
+```python
+import csv
+import io
+
+raw = '\ufeff品名,數量\n牛奶,3\n'.encode('utf-8')   # an inventory CSV saved by Excel: the file starts with a BOM
+for enc in ('utf-8', 'utf-8-sig'):
+    rows = list(csv.reader(io.StringIO(raw.decode(enc))))
+    print(f'{enc:9s} header={rows[0]}  first column name={rows[0][0]!r}')
+```
+
+```text
+utf-8     header=['\ufeff品名', '數量']  first column name='\ufeff品名'
+utf-8-sig header=['品名', '數量']  first column name='品名'
+```
+
+- 看一個檔有沒有 BOM：`open(檔名, 'rb').read(3) == b'\xef\xbb\xbf'`。
+- **放回 YouBike（任務 8）：** 行政機關辦公日曆 115 年（2026）、116 年（2027）的 CSV 都是 UTF-8 帶 BOM；欄位 `西元日期`（YYYYMMDD）、`星期`、`是否放假`（0 上班、2 放假）、`備註`，各 365 列。2026 年已經有新增的教師節、光復節（10/25，10/26 補假）、行憲紀念日；兩年都沒有補班。
+
+核對依據：2026-12-04 在 Youbike/.venv（Python 3.9.6）實跑；日曆檔從 data.gov.tw 資料集 14718 的下載連結唯讀下載到助理的 scratchpad 看格式，沒放進專案。本筆記不增加驗收完成數。
+
+### 2026-12-08：`date` 物件：`.year`、`.month`、`.day` 是內建的屬性，字串沒有
+
+**一句話：** `datetime.date` 是 Python 內建的日期物件，本身就帶 `.year`、`.month`、`.day` 三個屬性和 `.isoweekday()` 這類方法；字串 `"20261010"` 沒有這些，要先轉成 `date` 才能用。
+
+問題（Andrew 12/08）：`office_calendar_model.py` 第 54 行 `day.local_date.year`，為什麼 `local_date` 底下有 `year`？
+
+| 寫法 | 是什麼 | 從哪來 |
+|---|---|---|
+| `day` | 一列，是一個 `Office_Calendar_Day` 物件 | 第 53 行 `for day in self.days` |
+| `day.local_date` | 這一列的日期，是 `date` 物件 | 第 32 行把型別宣告成 `date`；第 9 行把 `"20261010"` 轉成 `date(2026, 10, 10)` |
+| `day.local_date.year` | 年份，是 `int`（2026） | `date` 物件內建的屬性，不是我們寫的欄位 |
+
+- 屬性：`.year`、`.month`、`.day`，取值不用加括號。
+- 方法：`.isoweekday()`，要加括號，星期一是 1、星期日是 7；第 40 行算星期就是用它。
+- 迴圈變數叫 `day`（一列），跟 `date` 物件的 `.day`（幾號）是兩回事。
+
+最小例子（實跑）：
+
+```python
+from datetime import date
+
+text = "20260302"                                          # 圖書館 CSV 裡的日期，還是字串
+d = date(int(text[:4]), int(text[4:6]), int(text[6:]))     # 轉成 date 物件（跟第 9 行一樣）
+print("1. type(d):", type(d).__name__, "| d =", d)
+print("2. d.year, d.month, d.day:", d.year, d.month, d.day, "| type(d.year):", type(d.year).__name__)
+print("3. d.isoweekday():", d.isoweekday())
+try:
+    text.year
+except AttributeError as error:
+    print("4. 字串 text.year:", type(error).__name__, "-", error)
+```
+
+```text
+1. type(d): date | d = 2026-03-02
+2. d.year, d.month, d.day: 2026 3 2 | type(d.year): int
+3. d.isoweekday(): 1
+4. 字串 text.year: AttributeError - 'str' object has no attribute 'year'
+```
+
+第 4 行的意思：`local_date` 如果還是字串 `"20261010"`，就沒有 `.year`。第 54 行能寫 `day.local_date.year`，是因為第 9 行已經先把字串轉成了 `date`；這也是 model_validator 用 `mode="after"` 的原因（第 6 節 12/08 那則的第 4 小節）。
+
+核對依據：2026-12-08 在 Youbike/.venv（Python 3.9.6）實跑一次；行號是 `office_calendar_model.py` 12/08 13:47 的存檔。本筆記不增加驗收完成數。
+
 ## 3. pytest：fixture、收尾與 HTTP 失敗測試
 
 ### 主題重點
 
 - fixture：測試在參數列寫它的名字就會執行；`return`／`yield` 的值交給測試，都沒有時是 None；`yield` 後面的程式在測試結束後才執行，用來收尾。
 - 收尾：assert 失敗會立刻丟例外，接著一定先執行 `finally`；會「等」的是帶 timeout 的呼叫。`finally` 要收什麼得自己寫：先放行、再 kill、最後 communicate。
-- HTTP 失敗路徑：容量和時間的判斷用 `MagicMock` 回應、替換 `monotonic` 測邏輯；讀取逾時（T4）用真實的本機 TCP 連線，只連上不回應。
+- HTTP 失敗路徑：容量和時間的判斷用 `MagicMock` 回應、替換 `monotonic` 測邏輯；讀取逾時（T4）用真實的本機 TCP 連線，只連上不回應。替換要換「產品查名字的那個模組」裡的名字：下載搬到共用模組後，patch 的位置要跟著搬（見 09/26 那則的 12-04 補）。
 - 每個案例只改一個值：`dict(基準, 欄位=新值)` 複製一份再改，案例之間不互相污染（例子見主題 6 的 test_station_model_quantity）。
+- fixture 的 scope：沒寫是 function，每個測試重新做一次、測完就收；`scope="module"` 整個測試檔只做一次，所有測試共用，整個檔跑完才收（2026-11-27）。
+- fixture 寫在 test 的參數裡就會先執行，就算 test 沒用到它的回傳值（像 test_dsn，要的是它把資料庫換成測試庫）；只要準備步驟、不要值時，可以寫成 `@pytest.mark.usefixtures(...)`。`conftest.py` 裡的 fixture 不用 import，pytest 自動提供（2026-12-07）。
 
 ### 2026-10-14：pytest fixture 的設定、回傳值與 yield 清理
 
@@ -549,6 +643,15 @@ monkeypatch.setattr("src.extract.youbike.monotonic", MagicMock(side_effect=[0, 3
 
 產品自己拋出內建 `TimeoutError("Time limit exceeded")`，由 `pytest.raises` 驗證。這只確認現有迴圈的時間判斷，沒有新增總下載硬截止，也不代表實際網路等待31秒。
 
+#### 下載搬到共用模組後，patch 要跟著搬（2026-12-04 補）
+
+任務 8 第 1 步要把下載迴圈抽到 `src/extract/http_download.py`，三個來源共用。`monkeypatch.setattr` 換的是「某個模組裡的某個名字」，所以要看產品搬完之後是在哪裡查這個名字（`tests/unit/test_youbike_extract.py`）：
+
+- **第 41 行** `"src.extract.youbike.requests.get"`：換的是 `requests` 這個模組的 `get`。大家共用同一個 `requests` 模組，共用函式只要寫 `requests.get(...)`，照樣會被換掉；寫成 `from requests import get` 就換不到了。
+- **第 65 行** `"src.extract.youbike.monotonic"`：換的是 youbike.py 自己的 `monotonic` 這個名字。計時搬到共用模組後，要改成 `"src.extract.http_download.monotonic"`；共用函式也要照原本的順序呼叫（開始時一次、每塊檢查一次），`side_effect=[0, 31]` 才對得上。
+
+核對依據：依 2026-12-04 的 `tests/unit/test_youbike_extract.py` 第 41、65 行與上面 T6 的說明推得，還沒實跑（共用模組還沒寫）。
+
 ### 2026-09-26：T4 test_http_read_timeout 的真實連線逾時
 
 T4保留真實TCP連線與Requests讀取逾時；沒有使用 `http_200_response` fixture，也沒有替換時鐘。
@@ -614,6 +717,210 @@ listener完成bind及listen，保持開啟
 ```
 
 這是測試刻意安排的故障條件。既有實測約10.00秒觸發；如果實際發生其他錯誤，或沒有拋出預期的ReadTimeout，測試仍會失敗，不會直接假定通過。本補充僅釐清目的地與流程，不新增驗收。
+
+### 2026-11-27：fixture 的 scope：預設（每個測試一次）和 `scope="module"`（整個檔一次）
+
+**一句話：** 沒寫 `scope` 的 fixture 是 function：每個測試都重新做一次、測完就收。`scope="module"` 是整個測試檔只做一次，所有測試共用同一份，整個檔跑完才收。
+
+問題（Andrew 11/27）：`scope=module` 和一般的 fixture 差在哪？
+
+#### 1. 在你的檔案的哪裡
+
+- `tests/unit/test_weather_load.py` 第 12–14 行 `weather_body`：`scope="module"`，整個檔只呼叫一次 `extract_weather()`，四個測試共用抓回來的 bytes。
+- `tests/conftest.py` 第 14 行 `test_conn`：沒寫 scope，就是 function。每個測試拿到自己的連線，測完 `rollback`，前一個測試寫的東西不會留給下一個。
+
+#### 2. 差在哪
+
+| | 預設（function） | `scope="module"` |
+|---|---|---|
+| 做幾次 | 每個測試一次 | 整個檔一次 |
+| `yield` 後面（收尾）什麼時候跑 | 每個測試結束就跑 | 整個檔的測試都跑完才跑 |
+| 幾個測試拿到的是不是同一個東西 | 不是，每個測試各一份 | 是，大家共用同一份 |
+| 適合放 | 會被改的、要每次乾淨的（連線、交易） | 做一次很花時間、又不會被改的（下載回來的資料） |
+
+#### 3. 最小例子（咖啡店，實跑）
+
+```python
+@pytest.fixture                      # 沒寫 scope：預設 function
+def cup():
+    log.append("開一個杯子")
+    yield "杯子"
+    log.append("收杯子")
+
+@pytest.fixture(scope="module")      # 整個檔一次
+def coffee_beans():
+    log.append("磨一次豆子")
+    yield "豆子"
+    log.append("倒掉豆子")
+
+def test_a(cup, coffee_beans): ...
+def test_b(cup, coffee_beans): ...
+def test_c(cup, coffee_beans): ...
+```
+
+```text
+磨一次豆子 → 開一個杯子 → test_a → 收杯子 → 開一個杯子 → test_b → 收杯子
+→ 開一個杯子 → test_c → 收杯子 → 倒掉豆子
+```
+
+豆子只磨一次，最後才倒；杯子三個測試各開一次、各收一次。
+
+#### 4. 兩個坑
+
+**共用的東西如果會被改，前面的測試會影響後面的。**
+
+```text
+module fixture 回傳 list ["拿鐵"]，test_1 append("美式")
+→ test_2 看到 ['拿鐵', '美式']（被 test_1 改過了）
+module fixture 回傳 bytes，每個測試自己 json.loads 一份再改
+→ test_2 看到 ['拿鐵']（沒被影響）
+```
+
+所以 `weather_body` 回傳 bytes，每個測試自己 `json.loads(weather_body)` 拿一份 dict 來改，測試 3、4 改副本也不會影響別的測試。
+
+**module 的 fixture 不能用 function 的 fixture。**
+
+```text
+ScopeMismatch: You tried to access the function scoped fixture conn with a module scoped request object.
+```
+
+整個檔只做一次的東西，不能依賴「每個測試都會換掉」的東西。所以 `weather_body` 只負責下載，不碰 `test_conn`；存 raw、載入都寫在測試裡，用各自的 `test_conn`。
+
+#### 5. 為什麼氣象測試這樣分
+
+| fixture | scope | 為什麼 |
+|---|---|---|
+| `weather_body` | module | 下載一次約 1.36 MB；四個測試要的都是同一份，抓四次只是變慢，官方也多被打三次 |
+| `test_conn` | function | 每個測試要有自己的交易，測完收回；共用的話，測試 2 存的列會留給測試 3，結果互相干擾 |
+
+核對依據：2026-11-27 實跑。pytest（Youbike/.venv，Python 3.9.6），咖啡店三個例子在 scratchpad 單次執行；行號是當天 12:16 的 `test_weather_load.py` 與 11/10 的 `conftest.py`。
+
+### 2026-12-07：fixture 的回傳值沒用到，參數為什麼還要留著（test_dsn、conftest.py）
+
+（10/14 那則講 fixture 這一邊：沒有 yield 時測試收到 None，但設定照樣生效。這則講測試這一邊：參數寫著，fixture 才會執行。）
+
+#### 1. 問題
+
+`tests/unit/test_youbike_extract.py` 第 45、55、62 行的三個 test，和第 88 行的 `local_server`，參數都寫了 `test_dsn`，函式裡卻沒用到它。而且這個檔裡沒有定義、也沒有 import `test_dsn`，看起來像一個沒用的變數，甚至不像 fixture。
+
+#### 2. test_dsn 在哪裡、做什麼
+
+它在 `tests/conftest.py`：
+
+```python
+5   @pytest.fixture
+6   def test_dsn(monkeypatch):
+7       dsn = get_env_variable("YOUBIKE_TEST_DATABASE_URL")
+...
+10      monkeypatch.setenv("YOUBIKE_DATABASE_URL", dsn)
+11      monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+12      yield dsn
+```
+
+- 第 5 行的 `@pytest.fixture` 就是把它標成 fixture 的那一行。
+- 第 10 行把產品讀的 `YOUBIKE_DATABASE_URL` 換成測試庫，第 11 行讓連到 127.0.0.1 的請求不走代理，第 12 行把測試庫的連線字串交給要用的人。
+- `conftest.py` 是 pytest 的特殊檔名：裡面的 fixture，pytest 會自動提供給同一個資料夾和底下所有的測試檔，不用 import。所以在測試檔裡找不到它的定義。
+- 在專案跑 `pytest --fixtures tests/unit/test_youbike_extract.py`，pytest 自己列出：
+
+```text
+test_conn -- tests/conftest.py:15
+test_dsn -- tests/conftest.py:6
+```
+
+- 名字用 `test_` 開頭容易讓人以為是 test，但 `conftest.py` 不會被當成測試檔收集，所以它不會被當成 test 執行。
+
+#### 3. 參數寫著，就會先執行（就算值沒用到）
+
+一般 Python 函式的參數只是接收值。pytest 的 test 不一樣：pytest 看到參數名稱是某個 fixture，就先執行 fixture 到 `yield`，再跑 test 的內容，test 結束後再執行 `yield` 後面的收尾。參數沒寫，那段程式根本不會執行。
+
+最小例子（廚房的測試模式，實跑）：
+
+```python
+@pytest.fixture
+def kitchen_test_mode():
+    print("1. fixture runs: switch the kitchen to TEST mode")
+    yield "test-mode"
+    print("3. fixture cleanup: switch back")
+
+def test_listed(kitchen_test_mode):   # kitchen_test_mode is never used below
+    print("2. test body runs")
+
+def test_not_listed():
+    print("2. test body runs (nothing ran before me)")
+```
+
+```text
+  1. fixture runs: switch the kitchen to TEST mode
+  2. test body runs
+.  3. fixture cleanup: switch back
+  2. test body runs (nothing ran before me)
+```
+
+- `test_listed` 裡完全沒用到 `kitchen_test_mode`，但參數寫著，第 1 步先跑、結束後第 3 步收尾。
+- `test_not_listed` 沒寫，直接跑第 2 步，前面什麼都沒發生。
+
+所以留著的不是「沒用的變數」，而是「一個準備步驟」，它剛好也回傳一個值。
+
+#### 4. 對到這個檔：每個位置要它做什麼
+
+| 位置 | 用到它的什麼 |
+|---|---|
+| 第 16 行 `test_db_failure` | 用它的值：第 21 行拿測試庫的連線字串改成一個沒人監聽的 port |
+| 第 45 行 `test_http_read_timeout` | 只要它的準備步驟：換成測試庫、設 `NO_PROXY`（這個 test 連本機的 127.0.0.1） |
+| 第 55 行 `test_response_size_limit` | 只要換成測試庫 |
+| 第 62 行 `test_stream_time_budget` | 只要換成測試庫 |
+| 第 88 行 `local_server` | fixture 依賴 fixture：用它的是第 101 行的 503 測試，那個 test 自己沒寫 `test_dsn`，全靠 `local_server` 帶進來；第 102 行直接讀 `os.environ["YOUBIKE_DATABASE_URL"]`，也要靠它先設好 |
+
+#### 5. 拿掉會怎樣
+
+`extract_youbike` 一開始就連資料庫（`src/extract/youbike.py` 第 90 行），用的是 `get_env_variable("YOUBIKE_DATABASE_URL")`：環境變數沒被換掉，就讀 `.env` 裡的**正式庫**。
+
+- 第 45、55、62 行三個 test 照樣會過（它們只檢查丟出來的錯誤），但每跑一次，就在正式庫的 run_status 留一筆 2099 年時段的紀錄：先寫 running，下載失敗後改成 failed。測試全綠，所以看不出來，這比測試失敗更危險。
+- 第 101 行的 503 測試：shell 沒設 `YOUBIKE_DATABASE_URL` 時，第 102 行是 KeyError、測試報錯；有設的話，就連到正式庫去數列數，也同樣留一筆 2099 年的紀錄。
+- 少了 `NO_PROXY`：你的環境如果有設代理，連 127.0.0.1 的請求會被送到代理，第 45、101 行的測試會用別的錯誤失敗。
+
+最小例子（商店程式：有環境變數就用測試庫，沒有就連正式庫，實跑）：
+
+```python
+@pytest.fixture
+def shop_env(monkeypatch):
+    monkeypatch.setenv("SHOP_DB", "shop_test")   # side effect: point the code at the test database
+    yield "shop_test"
+
+def connect_shop():
+    # like get_env_variable: environment first, otherwise the production default
+    return os.environ.get("SHOP_DB", "shop_production")
+
+def test_with_fixture(shop_env):                 # shop_env is never used in the body
+    print("with fixture   ->", connect_shop())
+
+def test_without_fixture():
+    print("without fixture ->", connect_shop())
+
+@pytest.mark.usefixtures("shop_env")
+def test_usefixtures():
+    print("usefixtures    ->", connect_shop())
+```
+
+```text
+with fixture   -> shop_test
+without fixture -> shop_production
+usefixtures    -> shop_test
+```
+
+#### 6. 只要準備步驟時，可以寫得更清楚
+
+- 只需要 fixture 的準備步驟、不需要它的值時，業界常寫成 `@pytest.mark.usefixtures("test_dsn")` 放在 test 上面，參數就不用寫。效果一樣（上面第三個 test），看的人一眼就知道「這裡要的是它的準備步驟」。
+- 第 88 行的 `local_server(test_dsn)` 是「這個 fixture 需要另一個 fixture 先跑」的標準寫法，保留。
+- 第 45、55、62 行要不要改成 `usefixtures` 由 Andrew 決定，現在的寫法功能上沒有問題。
+
+#### 7. 面試會怎麼問
+
+- pytest 的 fixture 跟一般函式參數有什麼不同？（參數名稱就是「我需要這個準備步驟」，pytest 先執行它、結束後收尾。）
+- `conftest.py` 是做什麼的？（放同一個資料夾底下共用的 fixture，不用 import。）
+- 怎麼確保測試不會連到正式環境？（環境切換集中在一個 fixture；連線時檢查資料庫名稱，像 `tests/conftest.py` 第 18 行 `test_conn` 檢查是不是 youbike_test；產品從環境變數讀設定，測試才換得掉。）
+
+核對依據：2026-12-07 實跑。`pytest --fixtures` 用 Youbike/.venv；兩個例子在 scratchpad 單次執行。行號是當天 14:05 的 `test_youbike_extract.py`（只改過第 41、65 行 patch 的位置，行數沒變）、14:05 的 `youbike.py` 與 11/10 的 `conftest.py`。
 
 ## 4. 受控時鐘
 
@@ -816,10 +1123,12 @@ def test_expired_without_raw_is_missing(youbike_test_env,controlled_raw_http_ser
 
 ### 主題重點
 
-- 重試由 Airflow 負責：`retries=4`（最多 5 次），退避約 66、171、324、600 秒，600 秒上限實際生效；Python 只做單次。
+- 重試由 Airflow 負責：`retries=4`（最多 5 次），退避約 66、171、324、600 秒，600 秒上限實際生效；Python 只做單次。退避要自己開 `retry_exponential_backoff`：Airflow 3.3.2 它是倍數，沒寫就是固定間隔，`max_retry_delay` 也不起作用；寫 `True` 會存成 true、讀回來換成 2.0（2026-12-04 氣象 DAG 漏了，已補）。
 - `retry_count` 用模板 `{{ ti.try_number - 1 }}` 傳進產品，模板算完是字串，寫入前用 `int()`；`op_kwargs` 的 key 要和函式參數名稱對上，對不上的會被默默丟掉。
 - 用 Airflow 跑 dbt 靠 `BashOperator`：`bash_command` 是一段交給終端機跑的文字，不是 function；dbt 程式（`.venv-dbt/bin/dbt`）用標籤找到 `dbt/tests/` 裡自己寫的 SQL，Airflow 看結束碼判斷成敗。每個檔的 `dag_id` 不能重複：重複時只會留下一個，沒有錯誤也沒有警告（2026-11-24）。
 - 排程對帳：`generate_series` 列出應該有的 slot，再用 `NOT EXISTS` 找出缺的；缺口記成 missing（2026-11-10 起由 `record_missing` 寫入）。
+- 自訂 `RetryPolicy.evaluate` 要照 Airflow 的參數寫：`(self, exception, try_number, max_tries, context=None)`。Airflow 用關鍵字呼叫，少寫參數會丟 `TypeError`，被 Airflow 接住後改走預設（任何錯都重試），task 不會因此失敗，所以看不出來（2026-12-04）。
+- 排程時間要對上游真正的發布時間：氣象署整點觀測最早 :08、常常 :18 才發布，:20 只剩約 2 分鐘，改成 :23。改 `schedule` 存檔時，Airflow 會立刻補跑最近錯過的那一格。Airflow 實際用的設定，查 metadata 的 `serialized_dag`，不是看檔案（2026-12-04）。
 
 ### 2026-10-08 D10：Airflow有限重試的實際證據
 
@@ -830,6 +1139,15 @@ def test_expired_without_raw_is_missing(youbike_test_env,controlled_raw_http_ser
 - D10完成，核心1/8、驗收7/36、Phase2 2/4。D11待處理跨程序slot排他與入口raw重播；已採用下一個30分鐘slot開始即過期，過期無raw記missing、不可抓現在snapshot假回補，已有raw仍可重播。
 
 限制：此證據證明實際重試上限／退避／原生日誌，不等於所有HTTP狀態都經過真實scheduler故障；分類另有既有policy方向檢查。完整ops run觀測留在D12，未宣稱exactly-once。
+
+#### 指數退避要自己開：沒寫就是固定間隔（2026-12-04 補）
+
+- Airflow 3.3.2 的 `retry_exponential_backoff` 是倍數，預設 0，也就是不退避，每次都等 `retry_delay`；`max_retry_delay` 只在退避時用來設上限（`airflow/models/taskinstance.py` 的 `next_retry_datetime`）。
+- 寫 `True`：存進 metadata 時是 `true`，讀回來換成 2.0（`airflow/serialization/serialized_objects.py`），所以 `youbike_realtime.py` 第 40 行有效。
+- 實際等待（用 Airflow 自己的 `next_retry_datetime` 在一個假的 task 上算）：沒退避是 60、60、60、60 秒，共 240 秒；寫 `True` 是 95、216、308、573 秒，共 1,192 秒。第 n 次落在 60×2^(n−1) 秒到它的兩倍之間，用 DAG、task、時間算 hash 分散開（jitter），所以每個 task 的秒數不一樣；上面的 66、171、324、600 也是這樣來的。
+- 12/04 檢查時發現氣象 DAG 的 fetch 沒寫這個參數，第 36 行的 `max_retry_delay=600` 等於沒用；Andrew 照建議 17:06 加上。
+
+核對依據：2026-12-04 讀 Youbike/.venv-airflow 的 Airflow 3.3.2 原始碼，等待秒數在 scratchpad 實跑；metadata 的 `serialized_dag` 用唯讀連線查。
 
 ### 2026-11-04：retry_count 怎麼從 Airflow 傳進產品，為什麼要傳、為什麼加 int()
 
@@ -1356,6 +1674,48 @@ DagRun state=failed
 
 核對依據：咖啡店範例、`dag_id` 互換都是 2026-11-24 在 scratchpad 的獨立 Airflow（SQLite）實跑，沒有碰專案的 Airflow；`bash_command` 的值、dbt 程式檔內容、`airflow.cfg` 設定是當天讀專案檔案得到的；cron 的時間用 croniter 算出來。
 
+### 2026-12-04：氣象 DAG 上線檢查：重試規則的參數、排程時間、改 schedule 會立刻補跑
+
+**一句話：** 框架呼叫你寫的方法時，參數要照框架的寫法；排程時間要對上游真正的發布時間；改 `schedule` 存檔時 Airflow 會補跑錯過的那一格；Airflow 實際用了什麼設定，要查 metadata，不是看檔案。
+
+#### 1. 自訂 RetryPolicy 的 `evaluate` 要照 Airflow 的參數寫
+
+- Airflow 3.3.2 在 `airflow/sdk/execution_time/task_runner.py` 的 `_evaluate_retry_policy` 用關鍵字呼叫：`policy.evaluate(exception=…, try_number=…, max_tries=…, context=…)`。
+- 寫成 `def evaluate(self, exception)` 時，多出來的關鍵字讓 Python 丟 `TypeError`；Airflow 接住、記一行「Retry policy evaluation failed, falling back to default behaviour」，改走預設：什麼錯都重試到次數用完。task 不會因此失敗，所以看不出來。
+- 正確寫法照 `youbike_realtime.py` 第 15 行：`def evaluate(self, exception, try_number, max_tries, context=None)`。
+- 怎麼驗：直接呼叫 Airflow 的 `_evaluate_retry_policy`，把 DAG 裡的 policy 傳進去。12/04 用改好的氣象 DAG 實跑：
+
+| 錯誤 | 結果 |
+|---|---|
+| `requests.Timeout`、`ConnectionError`、HTTP 503、429 | retry |
+| HTTP 404、`ValueError`（超過大小） | fail |
+
+#### 2. 排程時間要對上游真正的發布時間
+
+- 氣象署整點觀測第一次發布在 :08 或 :18。12/04 實查：13:00 那筆 13:09 抓還沒有，13:20 抓到的是 13:18:05 發布的檔；12/03 17:00 那筆 17:09 也還沒有。:20 抓只剩約 2 分鐘，晚一點就抓到上一小時的檔。
+- 同一分鐘還有 `youbike_freshness.py`（:20、:50）在 `dbt/` 跑：13:20 兩個都成功，新鮮度檢查 61.5 秒（今天其他輪 48–55 秒）。
+- 12/04 改成 :23：發布餘裕約 5 分鐘、跟新鮮度檢查錯開、dbt 約 95 秒在 :30 前結束。
+- 業界做法：照上游的發布時間（SLA）排，或用 sensor、資料到了才觸發（data-aware scheduling）。
+
+#### 3. 改 `schedule` 存檔時，Airflow 會立刻補跑錯過的那一格
+
+- 12/04 17:05 把 `20 * * * *` 改成 `23 * * * *` 存檔，Airflow 馬上建了一輪 logical date 16:23 的 run（上一輪是 16:20；16:23 在它之後、在現在之前），成功；之後照 :23 跑。
+- B 是比版本增量，多跑一輪結果不變；會對外送東西、或不冪等的 DAG，改排程前要想到這一輪。
+
+#### 4. Airflow 實際用了什麼設定：查 `serialized_dag`
+
+- Airflow 讀 DAG 檔之後，在 metadata 的 `serialized_dag` 表存一份 JSON；scheduler 用的是這份，不是檔案裡的字。
+- 12/04 唯讀查：氣象 DAG 17:06:24 那版 `"expression": "23 * * * *"`、`"retry_exponential_backoff": true`；realtime DAG 也是 `true`。
+- 存檔後先確認這裡更新了，再說「上線了」。
+
+#### 5. 面試會怎麼問
+
+- 排程時間怎麼決定？上游晚發布怎麼辦？
+- 你怎麼確認框架真的用了你寫的設定？
+- 自訂的重試規則寫錯了，系統會怎樣？
+
+核對依據：2026-12-04 實查。Airflow 3.3.2（Youbike/.venv-airflow）的 `task_runner.py`、`taskinstance.py`、`serialized_objects.py`；metadata 用唯讀連線查 `dag_run`、`task_instance`、`serialized_dag`；發布時間來自正式庫 `weather_observation` 的 `publish_time`（唯讀）。本筆記不增加驗收完成數。
+
 ## 6. Pydantic 來源模型
 
 ### 主題重點
@@ -1367,6 +1727,11 @@ DagRun state=failed
 - `ValidationError` 是 `ValueError` 的子類：`extract_youbike` 照樣記 failed 再往外丟，Airflow 照舊不重試。
 - alias：API 的名字只留在模型（`Field(alias="sno")`），程式和資料庫一律用 `station_id` 這類名字（2026-11-10 起）。
 - 現況：2026-11-09 已接進產品（`check_json` 移除，`load_youbike` 入口整批驗）；2026-11-10 起屬性改用資料庫名字。下面 11/09 的範例保留當時的 API 名字寫法。
+- 氣象回應的值全是字串：型別寫什麼，pydantic 就轉成什麼；`-99`、`X` 這類記號不是數字，要在轉換之前先換成 `None`，記號另外存一欄（2026-11-26）。
+- 多層 JSON：`AliasPath` 每一格往下走一層，字串在 dict 找鍵、數字在 list 拿位置（從 0 算）；座標照位置拿 WGS84，再用 `coordinate_name: Literal["WGS84"]` 比對名稱，順序一換就擋下（2026-11-26）。
+- class 有寫的欄位，JSON 一定要有而且要對；JSON 多出來的直接忽略；清單裡只要有一站少了必填欄位，整份就失敗（2026-11-26）。
+- 要同時看好幾個欄位、或要看整份檔才判斷得出對錯的規則，用 `@model_validator(mode="after")`：拿到轉好型別的 `self`，合格一定要 `return self`；整份的規則（不重複、年份）要包一層整份的模型，預期的年份從外面傳進去（2026-12-08）。
+- alias 只在輸入的名字跟欄位名不一樣時才寫：外層模型（`Office_Calendar` 的 `year`、`days`）是自己的程式傳進去的，名字跟欄位一樣就不用寫；沒寫 alias，key 就要跟欄位名一模一樣（2026-12-08）。
 
 ### 2026-11-09：Pydantic 和 model_validate 的關係：類別寫規則，model_validate 執行檢查；接收什麼、回傳什麼
 
@@ -2133,6 +2498,564 @@ same object: False
 
 核對依據：測試本體逐字取自 2026-11-09 15:11 的存檔；`dict` 範例在本機 Youbike/.venv（Python 3.9.6）實跑；`True` 在不嚴格時會被當成 `1`，依同日 LaxBox／StrictBox 範例的實跑結果。這次沒有重跑這支測試，本筆記不增加驗收完成數。
 
+### 2026-11-26：氣象來源模型：字串怎麼變數字、記號（-99）怎麼處理、TypeAdapter 在做什麼
+
+**一句話：** 氣象回應的值全是字串；型別寫什麼，pydantic 就轉成什麼。`-99`、`X` 這類記號不是數字，要在轉換之前先換成 `None`，記號本身另外記下來。
+
+問題（Andrew 11/26 依序問）：BeforeValidator 只處理 N/A，數字誰轉？那字串怎麼辦？源頭都是字串嗎？哪些要變 float？TypeAdapter 在幹嘛、為什麼不是放 float？那個函式需要嗎、寫在哪？經緯度為什麼不用？代碼是什麼意思？-99 不就是負數？不轉成 float 不是更糟？-99 為什麼不會被當負數？有意義的記號怎麼保留？欄位變兩倍佔空間值得嗎？能不能跳過、另外記？Optional 碰到 None 是跳過嗎？計算時怎麼處理？要不要用 Enum、值要不要改成 1、2、3？
+
+#### 1. 字串轉數字是 pydantic 做的
+
+- `BeforeValidator(函式)` 在 pydantic 轉型別**之前**先跑。函式只把記號換成 `None`，其他原樣交出去。
+- 接著 pydantic 照型別轉：`Optional[float]` 把 `'12.5'` 轉成 `12.5`；轉不了就報錯（`'abc'` → `float_parsing`）。
+- `strict=True` 會禁止字串轉數字（`float_type`），氣象模型不能開。
+- 11/24 那份回應的 26,288 個值全是字串。YouBike 的數字本來就是數字，所以那邊能開 strict。
+
+```text
+'12.5'  函式交出 '12.5' → pydantic 轉成 12.5
+'-99'   函式交出 None   → 收下 None
+'-3.2'  函式交出 '-3.2' → -3.2（真的負溫度照常保留）
+```
+
+#### 2. 哪些欄位轉什麼
+
+| 變成什麼 | 欄位 | 型別 |
+|---|---|---|
+| 數字，記號變 None | 氣溫、濕度、風速、氣壓、當日降水 | `Annotated[Optional[float], BeforeValidator(...)]` |
+| 數字，沒有記號 | WGS84 經緯度 | `float`（官方文件這兩欄沒有特殊代碼，876 站都轉得過去） |
+| 帶時區的時間 | 觀測時間、官方發布時間 | `AwareDatetime` |
+| 不動 | 站號 | `str`（`int("00123")` → `123`，前面的 0 會不見；很多站號有英文） |
+
+#### 3. class 和 TypeAdapter 的分工
+
+- class（例如 `Weather_Station`）只描述「一站」；每個欄位的型別都寫在 class 裡。
+- TypeAdapter 把同一套規則套到「一整串」：效果等於自己跑 `[Weather_Station.model_validate(d) for d in data]`，再加上清單本身的規則 `Field(min_length=1)`。
+- TypeAdapter 裡放什麼型別就檢查什麼。放 `Optional[float]` 意思會變成「整份回應是一個數字」，要放 `List[Weather_Station]`。
+- `Annotated[型別, 附加規則]` 兩處都會出現：欄位那裡附的是換記號的函式，清單那裡附的是「至少一站」。
+
+```text
+Product.model_validate(data)                      → 報錯 model_type（整串丟給「一件」的 class）
+TypeAdapter(List[Product]).validate_python(data)  → [Product(...), Product(...)]
+```
+
+#### 4. 記號（sentinel value）
+
+官方文件 V1.05 的特殊代碼：
+
+| 記號 | 意思 | 會出現在 |
+|---|---|---|
+| `-99` | 缺值或資料異常 | 五個要素 |
+| `X` | 儀器故障 | 五個要素 |
+| `T` | 雨跡：有下雨，少到量不出來 | 只有降水 |
+| `-98` | 連續 6 小時無降水 | 只有降水 |
+
+11/24 那份只出現 `-99`（每個要素 24–28 站）。`T` 其實是「有下雨」，`-98` 是「最近 6 小時沒下」、不等於「今天都沒下」，要不要當 0 到 D25 再定。（2026-12-01 定案：都不轉。Andrew：T 接近 0 但不是 0，不可以轉成 0；-98、-99、X 也留 NULL，看記號欄分辨。）
+
+`-99` 能轉成數字，問題是意思錯：
+
+```text
+三站平均：-99 存成數字 → -21.5
+          存成 NULL    → 17.2
+```
+
+函式比對的是字串：`'-99'` 對到記號就換成 `None`，`'-3.2'` 對不上就放行。不能用「小於 0」判斷。
+
+#### 5. Optional 與 NULL 怎麼算
+
+- `Optional[float]` = float 或 None。收到 `None` 是收下，不是跳過；欄位整個不見還是報 `missing`。
+- SQL：`avg`、`max` 跳過 NULL；`count(*)` 數列（3）、`count(欄位)` 數有值的（2）；`NULL + 1` 還是 NULL；`where t > 15` 不含 NULL。
+- Python：`sum([17.8, 16.6, None])` → `TypeError`，要先排除 `None`。
+
+#### 6. 記號的意思怎麼留：最後改成明細表
+
+| 存法 | 一天（876 站 × 24 小時，只算五個要素的欄位） |
+|---|---|
+| 數字＋整份原字串 | 2.26 MB |
+| 數字＋只存記號 | 1.63 MB |
+| 只有數字 | 1.56 MB |
+
+最後定案（Andrew 11/26）：主表的數字遇到記號放 NULL、不存原字串；另開**記號明細表**，一個記號一列（raw_id、站號、觀測時間、要素、記號）；再一張**記號說明表**（記號 → 意思）。11/24 那份會有 130 列明細（876 站裡 37 站帶記號）。同站同小時更新時，明細也要一起改。表名別叫 error，`T`、`-98` 不是錯誤。
+
+#### 7. 用 Enum 寫記號清單
+
+```python
+class PayCode(str, Enum):      # 值是字串，所以繼承 str
+    CARD_DECLINED = "-1"
+    BANK_TIMEOUT = "X"
+```
+
+```text
+PayCode("-1") → PayCode.CARD_DECLINED；.name 'CARD_DECLINED'；.value '-1'
+code: Optional[PayCode] 收到 'abc' → 報錯 enum（官方出新記號會當場發現）
+```
+
+- 值用官方記號，不改成 1、2、3：名字已經負責看得懂；改成數字要多一份對照表（`Renumbered('-1')` → `ValueError`）；raw 和明細才對得上；D23 要求保留來源的記號。
+- Python 3.9 沒有 `StrEnum`，要寫 `class X(str, Enum)`。
+- 同一個值讀兩次：數字欄掛「記號換成 None」，記號欄掛「是記號才留下」，兩個函式都從 Enum 取記號清單。
+
+核對依據：2026-11-26 實跑。Pydantic 2.13.5 範例在 Youbike/.venv（Python 3.9.6）；SQL 範例在 youbike_test 唯讀查詢或臨時表，跑完 rollback；記號與數量來自 11/24 下載的官方回應與官方文件 V1.05；空間數字是臨時表實測。
+
+### 2026-11-26：座標怎麼抓：AliasPath 字串找鍵、數字拿位置；照位置拿 WGS84，再用 coordinate_name 比對名稱
+
+**一句話：** JSON 讀進 Python 就是一層層的 dict 和 list。`AliasPath` 每一格往下走一層：字串在 dict 找鍵，數字在 list 拿位置（從 0 算）。`Coordinates` 是 list，WGS84 在 index 1，所以照位置拿；再用 `coordinate_name: Literal["WGS84"]` 比對那一組的名稱，順序一換就當場報錯。
+
+問題（Andrew 11/26 依序問）：第 17–18 行每站都失敗，該怎麼抓？`AliasPath("GeoInfo", "Coordinates")["StationLongitude"]` 可以嗎？建議怎麼抓？資料有好幾層也能用小 class 嗎？是不是就不需要 AliasPath？第 17–18 行能不能直接改成 `alias=`？能不能透過拆解直接抓，一定要另外寫 function 嗎？`Coordinates` 下面不是 JSON 嗎，這樣抓得到？完整資料格式長怎樣？`1` 是 index 嗎？AliasPath 是數字當 index、字串當階層去比對？`coordinate_name` 是不是多餘？
+
+#### 1. 完整資料格式：哪裡是 dict、哪裡是 list
+
+11/24 那份真實回應，第一站展開（`{ }` 是 dict，`[ ]` 是 list）：
+
+```text
+{                                              dict
+  "cwaopendata": {                             dict
+    "sent": "2026-11-24T19:28:05+08:00",       官方發布時間（第 4 步比新舊用）
+    "dataid": "O-A0001-001",
+    ...（identifier、sender、status、msgType、scope）
+    "dataset": {                               dict
+      "Station": [                             list：876 站
+        {                                      dict：一站（模型讀這一層）
+          "StationName": "崇德",
+          "StationId": "C0TB40",
+          "ObsTime": {"DateTime": "2026-11-24T19:00:00+08:00"},
+          "GeoInfo": {
+            "Coordinates": [                   list：兩組座標
+              {"CoordinateName": "TWD67", "CoordinateFormat": "decimal degrees",
+               "StationLatitude": "24.167948", "StationLongitude": "121.649251"},   ← index 0
+              {"CoordinateName": "WGS84", "CoordinateFormat": "decimal degrees",
+               "StationLatitude": "24.166144", "StationLongitude": "121.657414"}    ← index 1
+            ],
+            "StationAltitude": "8.0", "CountyName": "花蓮縣", "TownName": "秀林鄉", ...
+          },
+          "WeatherElement": {
+            "Weather": "陰", "Now": {"Precipitation": "5.5"},
+            "WindDirection": "268.0", "WindSpeed": "1.7", "AirTemperature": "17.8",
+            "RelativeHumidity": "79", "AirPressure": "1020.7",
+            "GustInfo": {...}, "DailyExtreme": {...}
+          }
+        },
+        …其餘 875 站，格式一樣
+      ]
+    }
+  }
+}
+```
+
+- 整份只有兩個 list：`Station`（876 站）和 `Coordinates`（兩組座標），其他都是 dict。
+- 值全是字串，連數字也是（`"17.8"`、`"79"`）。
+
+#### 2. AliasPath 怎麼往下走
+
+- 每一格照順序往下走一層：**字串**在這層的 dict 找鍵；**數字**在這層的 list 拿位置（index，從 0 算）。格數不限。
+- JSON 讀進來就是 dict 和 list，所以 `Coordinates` 底下抓得到。真實資料第一站一步一步走：
+
+```text
+station               → dict
+["GeoInfo"]           → dict
+["Coordinates"]       → list   兩組座標
+[1]                   → dict   WGS84 那組
+["StationLatitude"]   → str    '24.166144'
+```
+
+- 型別要對上那一層：在 list 上用字串就找不到。原本第 17–18 行 `AliasPath("GeoInfo", "Coordinates", "CoordinateName", "StationLatitude")` 在 list 上找 `"CoordinateName"`，876 站 × 2 欄 = 1,752 個 `missing`。
+- `index 1` 不是網站給的數字：是打開資料看到 WGS84 排第二。
+- `alias=` 只看這一層的鍵（例如 `alias="StationId"`）；要往下走好幾層才用 `AliasPath`（例如 `AliasPath("ObsTime", "DateTime")`）。
+
+#### 3. 行不通的寫法
+
+```text
+AliasPath("GeoInfo", "Coordinates")["StationLongitude"]
+→ TypeError: 'AliasPath' object is not subscriptable（AliasPath 只是路線說明，不是資料）
+
+資料["GeoInfo"]["Coordinates"]["StationLongitude"]
+→ TypeError: list indices must be integers or slices, not str（list 只能用位置取）
+
+第 17 行直接改成 alias="StationLatitude"
+→ missing：站這一層只有 StationName、StationId、ObsTime、GeoInfo、WeatherElement 五個鍵
+```
+
+#### 4. 抓法比較
+
+| 做法 | 要不要另外寫 function | 順序換了 |
+|---|---|---|
+| 只照位置拿 index 1 | 不用 | 默默拿到 TWD67（這站兩組差約 800 公尺），不報錯 |
+| **照位置拿＋`coordinate_name` 比對名稱（採用）** | 不用，三行都是拆解 | 當場報錯 |
+| 整個 list 讀進來，交給小 class，再用 `next()` 挑名字 | 要（property） | 照樣拿對 |
+
+#### 5. 採用的寫法（Andrew 11/26 選，請助理代寫）
+
+```python
+from typing import Annotated,List,Literal,Optional        # 第 1 行加 Literal
+
+class Weather_Station(BaseModel):
+    ...
+    Latitude: float = Field(validation_alias=AliasPath("GeoInfo", "Coordinates", 1, "StationLatitude"))       # 第 17 行
+    Longitude: float = Field(validation_alias=AliasPath("GeoInfo", "Coordinates", 1, "StationLongitude"))     # 第 18 行
+    coordinate_name: Literal["WGS84"] = Field(validation_alias=AliasPath("GeoInfo", "Coordinates", 1, "CoordinateName"))  # 第 19 行
+```
+
+- 站上直接有扁平的 `Latitude`、`Longitude`，形狀跟 YouBike 的模型一樣；但名稱大小寫不同（YouBike 是 `latitude`、`longitude`），照 YouBike 類推寫 `站.latitude` 會 `AttributeError`。
+- 字串 `'24.166144'` 變成數字，是因為欄位寫 `float`。
+
+#### 6. coordinate_name 的用法：比對名稱
+
+- `Literal["WGS84"]` 的意思是「這一格只能是 `"WGS84"`」。收到別的字（`"TWD67"`、`"WGS 84"`）就報 `literal_error`。
+- 照位置拿 index 1，靠的是「第二組一定是 WGS84」；第 19 行讀同一個位置的 `CoordinateName` 來比對，確認這件事。
+- 它存下來的值永遠是 `"WGS84"`，工作是檢查，不是存資料；但 `model_dump()` 會帶出這一欄，寫進資料表時要自己挑欄位，或在欄位加 `exclude=True` 讓它不進 dump（待 Andrew 決定）。
+- 真實資料第一站把兩組順序對調後實跑：
+
+```text
+拿掉第 19 行  → 24.167948 121.649251（這是 TWD67 的值，沒報錯）
+有第 19 行    → literal_error ('GeoInfo', 'Coordinates', 1, 'CoordinateName')
+```
+
+- 驗證結果：876 站通過，經緯度和原始資料裡名稱是 WGS84 那組逐站一致；五種壞資料都在驗證時就失敗：兩組順序對調、只剩 TWD67、座標清單是空的、沒有 `Coordinates`、名稱拼成 `"WGS 84"`。
+- 代價：官方哪天換了順序，這種寫法會當場失敗，要改程式；要不要留第 19 行由 Andrew 決定。
+- 已知限制（修完再審找到，待 Andrew 決定）：只檢查 index 1，index 0 不看；兩組都標 WGS84 時會默默取 index 1（官方格式不會這樣，11/24 那份 876 站都是 TWD67、WGS84）。經緯度收得下 `true`（變成 1.0）、`"NaN"`、`"Infinity"`；之後資料表的範圍 CHECK 擋得到 NaN、inf 和超出範圍的值，擋不到 `true`，要不要在 Python 先擋 bool 再決定。
+
+#### 7. 第一版寫法（已換掉）
+
+一開始是「整個 list 讀進來（`List[小 class]`）＋ `wgs84` property 用 `next()` 挑名字」。事後審查找到兩個缺口：少了 WGS84（只剩 TWD67 或清單是空的）也能通過驗證，到取 `.wgs84` 時才出錯；站上沒有扁平的經緯度，`model_dump()` 還會帶出 TWD67。Andrew 問「能不能透過拆解直接抓」，改成第 5 節的寫法，兩個缺口都在驗證時擋下。
+
+核對依據：2026-11-26 實跑。Pydantic 2.13.5、Python 3.9.6（Youbike/.venv）；真實資料是 `Youbike/data/raw/weather/O-A0001-001_20261124_1928.json`（11/24 下載的官方回應）；驗證腳本在助理的 scratchpad，不在專案內。
+
+### 2026-11-26：`List[Weather_Station]` 要不要跟 JSON 完全一樣：多的忽略，少的整份失敗
+
+**一句話：** class 有寫的欄位，JSON 一定要有而且要對；JSON 多出來的欄位直接忽略。清單裡只要有一站少了必填欄位，整份就失敗。
+
+問題（Andrew 11/26）：`List[Weather_Station]` 這一步，是必須完全符合 `Weather_Station` 的格式嗎？JSON 的欄位看起來比這個 class 多很多。
+
+#### 1. 在檔案的哪裡
+
+- `src/extract/weather_model.py` 有兩處 `List[Weather_Station]`，行為相同：清單裡每一站都用第 13 行的 `Weather_Station` 檢查一次。
+  - 第 33 行 `Weather_Stations`：TypeAdapter，直接收站的清單。
+  - 第 38 行 `stations`：外層模型 `Weather_Response`（第 36 行起）的欄位，從整份回應的 `cwaopendata → dataset → Station` 讀進來。
+- 第 14 行 `model_config = ConfigDict()` 沒有設定 `extra`，用的是預設的「忽略多的」。
+
+#### 2. 規則
+
+| JSON 的情況 | 結果 |
+|---|---|
+| 多了 class 沒寫的欄位（`StationName`、`CountyName`、`Weather`、`GustInfo`、`DailyExtreme`…） | 忽略，不報錯，也不會出現在讀出來的結果（`model_dump()`）裡 |
+| 少了 class 有寫的欄位（例如某站沒有 `AirPressure`） | 報錯 `missing`，而且整份失敗，不是只跳過那一站 |
+
+#### 3. 最小例子（菜單）
+
+```python
+class Dish(BaseModel):
+    name: str
+
+TypeAdapter(List[Dish]).validate_python([{"name": "湯", "price": 60, "spicy": False}, {"name": "飯", "price": 20}])
+```
+
+```text
+多出 price、spicy        → [Dish(name='湯'), Dish(name='飯')]，結果裡只有 name
+第二道少了 name          → missing (1, 'name')：第 1 號那道少了 name，整串失敗
+改成 extra='forbid'      → extra_forbidden (0, 'price')：多一個欄位就報錯
+```
+
+#### 4. 為什麼不改成 `extra='forbid'`
+
+官方哪天多加一個我們用不到的欄位，整份就會失敗。我們只在乎用到的欄位在不在、對不對。
+
+#### 5. 真實資料
+
+11/26 18:38 發布的那份（測試庫 `weather` 表 `id` 1）每站都有一堆 class 沒寫的欄位，876 站仍然全部通過。
+
+核對依據：2026-11-26 實跑。Pydantic 2.13.5、Python 3.9.6（Youbike/.venv）；菜單例子在 .venv 單次執行；行號是當天 19:11 的存檔。
+
+### 2026-12-08：model_validator：一列裡的欄位互相核對、整份檔一起檢查（辦公日曆）
+
+**一句話：** `@model_validator(mode="after")` 等一筆資料的每個欄位都轉好、檢查過才跑，拿到的是整個物件 `self`。要同時看兩個以上欄位、或要看整份檔才判斷得出對錯的規則，寫在這裡。不合格就 `raise ValueError`，合格一定要 `return self`。
+
+問題（Andrew 12/08）：把 `office_calendar_model.py` 裡 model_validator 的部分寫進筆記。這個檔是第 2 步 Ⓐ，12/08 13:10 由助理照 Andrew「這部分你幫我做」代寫。「欄位先檢查、model_validator 後跑、欄位沒過就不跑」見本節 11/09 那則，這則只寫新的部分。
+
+#### 1. 在檔案的哪裡
+
+`src/extract/office_calendar_model.py` 有兩個 model_validator：
+
+| 行 | 在哪個類別 | 看得到什麼 | 檢查什麼 |
+|---|---|---|---|
+| 37–43 `weekday_matches_date` | `Office_Calendar_Day`（一列） | 這一列的 4 個欄位 | 檔案寫的星期，要跟日期算出來的一樣 |
+| 50–60 `whole_year` | `Office_Calendar`（整份） | 所有列，加上呼叫的人給的 `year` | ① 每一列都在那一年 ② 日期不重複（原本還有第 ③ 項，12/08 拿掉，見本則最後一段） |
+
+#### 2. 規則寫在哪一層：看判斷對錯要看到多少資料
+
+| 規則 | 要看到什麼 | 寫在哪（行） |
+|---|---|---|
+| 西元日期是 8 位數字、是真的日期 | 一個欄位 | `BeforeValidator`（第 5–9、32 行） |
+| 是否放假只能是 0 或 2 | 一個欄位 | `BeforeValidator`（第 11–17、34 行） |
+| 星期只能是一～日 | 一個欄位 | `Literal`（第 33 行） |
+| 星期要跟日期對得上 | 同一列的兩個欄位 | 一列的 model_validator（第 37–43 行） |
+| 每列都在那一年、日期不重複 | 整份所有列 | 整份的 model_validator（第 50–60 行） |
+| 我們需要的每一天都有日曆 | YouBike 的資料和日曆 | 第 4 步（D31）三來源對帳（12/08 起） |
+
+一列的模型只看得到自己那一列，所以整份的規則要另外包一層模型（`Office_Calendar`：`year` ＋ `days` 清單），把 model_validator 寫在那一層。
+
+#### 3. 最小例子：圖書館的開館表
+
+第 2 步引導用過的情境，這次把每一步印出來：① 是欄位轉換，② 是一列的 model_validator，③ 是整份的 model_validator。
+
+```python
+WEEKDAY_TEXT = {1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "日"}
+
+def parse_yyyymmdd(value):
+    print("    ① 欄位轉換 日期:", repr(value))
+    return date(int(value[:4]), int(value[4:6]), int(value[6:]))
+
+class LibraryDay(BaseModel):
+    day: Annotated[date, BeforeValidator(parse_yyyymmdd)] = Field(alias="日期")
+    weekday_text: Literal["一", "二", "三", "四", "五", "六", "日"] = Field(alias="星期")
+    open_code: Literal["Y", "N"] = Field(alias="開館")
+
+    @model_validator(mode="after")
+    def weekday_matches_date(self):
+        print("    ② 這一列 after:", repr(self.day), self.weekday_text)
+        real = WEEKDAY_TEXT[self.day.isoweekday()]
+        if real != self.weekday_text:
+            raise ValueError(f"{self.day} 是星期{real}，檔案寫星期{self.weekday_text}")
+        return self
+
+class LibraryMonth(BaseModel):
+    month: int
+    days: List[LibraryDay] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def whole_month(self):
+        print("    ③ 整份 after: 列數", len(self.days))
+        for d in self.days:
+            if d.day.month != self.month:
+                raise ValueError(f"{d.day} 不在 {self.month} 月")
+        all_days = [d.day for d in self.days]
+        if len(set(all_days)) != len(all_days):
+            raise ValueError("同一天出現兩次")
+        return self
+
+def check(label, month, text):
+    print(label)
+    rows = list(csv.DictReader(io.StringIO(text)))
+    try:
+        m = LibraryMonth(month=month, days=rows)
+        print("  → 通過:", [(d.day.isoformat(), d.open_code) for d in m.days])
+    except ValidationError as error:
+        for e in error.errors():
+            print("  → 擋下:", e["loc"], e["msg"])
+
+HEAD = "日期,星期,開館\n"
+check("A. 好的檔（要 3 月，兩列）", 3, HEAD + "20260301,日,N\n20260302,一,Y\n")
+check("B. 第 1 號那列星期寫錯", 3, HEAD + "20260301,日,N\n20260302,二,Y\n")
+check("C. 每列都對，但要的是 4 月", 4, HEAD + "20260301,日,N\n20260302,一,Y\n")
+check("D. 同一天出現兩次", 3, HEAD + "20260302,一,Y\n20260302,一,N\n")
+```
+
+```text
+A. 好的檔（要 3 月，兩列）
+    ① 欄位轉換 日期: '20260301'
+    ② 這一列 after: datetime.date(2026, 3, 1) 日
+    ① 欄位轉換 日期: '20260302'
+    ② 這一列 after: datetime.date(2026, 3, 2) 一
+    ③ 整份 after: 列數 2
+  → 通過: [('2026-03-01', 'N'), ('2026-03-02', 'Y')]
+B. 第 1 號那列星期寫錯
+    ① 欄位轉換 日期: '20260301'
+    ② 這一列 after: datetime.date(2026, 3, 1) 日
+    ① 欄位轉換 日期: '20260302'
+    ② 這一列 after: datetime.date(2026, 3, 2) 二
+  → 擋下: ('days', 1) Value error, 2026-03-02 是星期一，檔案寫星期二
+C. 每列都對，但要的是 4 月
+    （兩列的 ①② 跟 A 一樣，這裡省略）
+    ③ 整份 after: 列數 2
+  → 擋下: () Value error, 2026-03-01 不在 4 月
+D. 同一天出現兩次
+    （兩列的 ①② 都通過，這裡省略）
+    ③ 整份 after: 列數 2
+  → 擋下: () Value error, 同一天出現兩次
+```
+
+- **順序（A）：** 每一列先 ① 再 ②；所有列都過了，才跑 ③。
+- **一列被擋（B）：** ③ 就不跑。錯誤的位置 `loc` 是 `('days', 1)`：`days` 清單的第 1 號（從 0 算）。`raise ValueError` 被包成 `ValidationError`，訊息前面加上 `Value error, `。
+- **每一列都對、整份不對（C、D）：** 只有 ③ 擋得下。整份的錯誤不屬於哪一列，`loc` 是空的 `()`，要知道哪裡錯只能看訊息，所以辦公日曆第 55 行的訊息寫出了是哪一天。
+
+#### 4. mode="before" 和 mode="after" 拿到什麼
+
+```python
+class Peek(BaseModel):
+    day: Annotated[date, BeforeValidator(parse_yyyymmdd)] = Field(alias="日期")
+
+    @model_validator(mode="before")
+    @classmethod
+    def see_before(cls, data):
+        print("    before 拿到:", type(data).__name__, data)
+        return data
+
+    @model_validator(mode="after")
+    def see_after(self):
+        print("    after 拿到:", type(self).__name__, repr(self.day))
+        return self
+
+Peek.model_validate({"日期": "20260302"})
+```
+
+```text
+    before 拿到: dict {'日期': '20260302'}
+    ① 欄位轉換 日期: '20260302'
+    after 拿到: Peek datetime.date(2026, 3, 2)
+```
+
+| | before | after |
+|---|---|---|
+| 什麼時候跑 | 欄位轉換之前 | 所有欄位都轉好、檢查過之後 |
+| 拿到什麼 | 原始輸入：dict，key 還是中文欄名，值還是字串 | 模型物件 `self`，日期已經是 `date` |
+| 寫法 | 加 `@classmethod`，參數是 `cls, data` | 一般方法，參數是 `self` |
+| 回傳 | 交給欄位檢查的資料（通常是 dict） | `self` |
+
+辦公日曆的兩個檢查都要用轉好的日期（`isoweekday()`、`.year`），所以用 after；用 before 的話，要自己再把 `"20261010"` 解析一次。
+
+#### 5. 一定要 return self
+
+```python
+class Book(BaseModel):
+    pages: int
+
+    @model_validator(mode="after")
+    def pages_positive(self):
+        if self.pages <= 0:
+            raise ValueError("頁數要大於 0")
+        # 忘了 return self
+
+class Shelf(BaseModel):
+    books: List[Book]
+```
+
+| 忘了 `return self` 時怎麼呼叫 | 結果 |
+|---|---|
+| `Book.model_validate({"pages": 100})` | 回傳 `None` |
+| `Book(pages=100)` | 物件照樣建好，但跳出 ``UserWarning: A custom validator is returning a value other than `self`.`` |
+| `Shelf(books=[{"pages": 100}])`：一列放在清單裡 | 那一列變成 `None`（`Shelf(books=[None])`），**沒有任何警告** |
+| `Shelf` 加上整份的 model_validator，裡面讀 `b.pages` | `AttributeError: 'NoneType' object has no attribute 'pages'` |
+
+辦公日曆就是後兩種：每一列都放在 `Office_Calendar.days` 裡。照上面的例子推，第 43 行少了 `return self`，`days` 會變成 `[None, None, …]`，`whole_year` 第 54 行一讀 `day.local_date` 就丟 `AttributeError`。這是程式錯誤，不是資料不合格的 `ValidationError`，訊息也不會說是哪一列。
+
+#### 6. 為什麼 year 要從外面傳進去
+
+CSV 裡只有日期，沒有寫「這份應該是哪一年」。呼叫的人才知道要的是哪一年（`office_calendar.py` 第 7–10 行 `calendar_url` 的 key）。如果網址表貼錯，例如 2027 的位置貼成 2026 的網址，每一列單獨看都對，只有 `whole_year` 的第 ① 項擋得下（就像例子 C）。
+
+Ⓒ 的呼叫方式（pydantic 沒有 `model_validate_csv`）：
+
+```python
+Office_Calendar(year=year, days=list(csv.DictReader(io.StringIO(body.decode("utf-8-sig")))))
+```
+
+#### 7. 業界做法與面試會怎麼問
+
+- 業界常把來源檢查分三層：欄位（型別、值域）、單列（欄位之間）、整份（不重複、筆數、期間）。整份的規則常在載進資料庫後再擋一次：primary key、unique，或 dbt 的 `unique` test。
+- 面試會問：
+  - 一列裡兩個欄位要互相核對，寫在哪？→ 整筆的 model_validator（after），因為要等兩個欄位都轉好型別。
+  - 「不重複」「筆數對不對」寫在哪？→ 一列的模型看不到別列，要包一層整份的模型；載進資料庫後再用 primary key 或 dbt test 擋一次。
+  - 怎麼確定下載到的是要的那一份？→ 把預期（年份、天數）從外面傳進去比對，不只相信檔案自己寫的內容。
+
+核對依據：2026-12-08 實跑。Pydantic 2.13.5、Python 3.9.6（Youbike/.venv）；圖書館、Peek、Book／Shelf 例子在 scratchpad 各單次執行，不進專案；行號是 12/08 13:47 的存檔。`office_calendar_model.py` 本身沒有跑（照 12/01 條，測試留到「幫我檢查」）。本筆記不增加驗收完成數。
+
+#### 外層模型為什麼不用 alias；year、days 從哪來（2026-12-08 補）
+
+問題（Andrew 12/08）：`Office_Calendar` 的欄位為什麼沒有 alias？這樣不就無法從 JSON 抓資料？`year`、`days` 的資料從哪來？
+
+- alias 只在「輸入的名字跟欄位名不一樣」時才寫。沒寫 alias，pydantic 就直接拿欄位名去找 key。
+- `Office_Calendar`（第 45–48 行）不直接讀官方檔案，是我們的程式自己組出來的外層：`year`、`days` 是自己傳進去的名字，跟欄位名一樣，所以不用 alias。
+- 名字對不上的是每一列：官方 CSV 的第一行是中文欄名，所以 alias 寫在 `Office_Calendar_Day`（第 32–35 行，`alias="西元日期"` 那幾個）。
+- 來源是 CSV，不是 JSON；CSV 讀成 dict 以後，pydantic 檢查的方式跟 JSON 一樣。
+
+year、days 從哪來（`office_calendar.py`，Ⓒ 的 `store_calendar_day`）：
+
+```text
+ingest_calendar(2026)                                    第 45 行
+ └ 用 calendar_url[2026] 下載                             第 13、16 行
+ └ store_raw 存進 calendar 表：year=2026，body=整份 CSV 的 bytes   第 22 行
+
+store_calendar_day（Ⓒ）
+ └ select body, year from calendar where id = raw_id     第 34 行
+ └ body, year = raw                                      第 37 行
+    year → 直接傳給 year=
+    body → .decode("utf-8-sig")   bytes 變字串，順便去掉開頭的 BOM
+         → io.StringIO(...)       讓字串可以當成檔案來讀
+         → csv.DictReader(...)    第一行當 key，之後每一列變成一個 dict
+         → list(...)              一整年的 dict → 傳給 days=
+```
+
+最小例子（圖書館開館表，實跑）：
+
+```python
+text = "日期,開館\n20260301,N\n20260302,Y\n"     # 圖書館的 CSV：第一行是中文欄名
+rows = list(csv.DictReader(io.StringIO(text)))
+print("1. DictReader 給的 rows:", rows)
+
+class LibraryDay(BaseModel):            # 對到 Office_Calendar_Day：key 是 CSV 的中文欄名，要 alias
+    day: str = Field(alias="日期")
+    open_code: str = Field(alias="開館")
+
+class LibraryMonth(BaseModel):          # 對到 Office_Calendar：key 是自己傳的 month、days，不用 alias
+    month: int
+    days: List[LibraryDay]
+
+m = LibraryMonth(month=3, days=rows)
+print("2. LibraryMonth(month=3, days=rows):", m.month, [(d.day, d.open_code) for d in m.days])
+
+try:
+    LibraryMonth.model_validate({"月": 3, "days": rows})
+except ValidationError as error:
+    print("3. key 寫成「月」:", [(e["loc"], e["type"]) for e in error.errors()])
+```
+
+```text
+1. DictReader 給的 rows: [{'日期': '20260301', '開館': 'N'}, {'日期': '20260302', '開館': 'Y'}]
+2. LibraryMonth(month=3, days=rows): 3 [('20260301', 'N'), ('20260302', 'Y')]
+3. key 寫成「月」: [(('month',), 'missing')]
+```
+
+1. `DictReader` 給的每個 dict，key 都是 CSV 第一行的中文欄名，這就是 `days` 裡裝的東西。
+2. 外層的 `month`、`days` 用欄位名就對得上；每一列再靠 `LibraryDay` 的 alias，把中文 key 對到 `day`、`open_code`。
+3. 沒寫 alias 的欄位，key 一定要跟欄位名一模一樣；寫成「月」就會報 `missing`。
+
+核對依據：2026-12-08 在 Youbike/.venv（Pydantic 2.13.5、Python 3.9.6）實跑一次；`office_calendar.py` 的行號是 12/07 18:51 的存檔，`office_calendar_model.py` 是 12/08 13:47 的存檔。本筆記不增加驗收完成數。
+
+#### 整份的第 ③ 項：先改成「不缺日子」，最後整個拿掉（2026-12-08 改兩次）
+
+原本的第 ③ 項（第 60–63 行）：
+
+```python
+# 3. 列數等於那一年的天數（365 或 366）
+days_in_year = (date(self.year + 1, 1, 1) - date(self.year, 1, 1)).days
+if len(dates) != days_in_year:
+    raise ValueError(f"{self.year} 年應該有 {days_in_year} 天，檔案有 {len(dates)} 列")
+```
+
+**第一次改（15:32，Andrew 選 B）：** Andrew 指出這等於先假設正確的檔一定是 1/1～12/31 的整年；來源如果改成從 2/12 開始就會被擋下，這件事沒辦法 100% 肯定，也沒有對應的機制。改成只要求「最早到最晚那天之間不缺日子」：
+
+```python
+first, last = min(dates), max(dates)
+days_between = (last - first).days + 1
+if len(dates) != days_between:
+    raise ValueError(f"{first} 到 {last} 之間缺了 {days_between - len(dates)} 天（應該有 {days_between} 天，檔案只有 {len(dates)} 列）")
+```
+
+`len(dates)`（有幾列）和 `days_between`（第一天到最後一天有幾天）都從 `dates` 算，但算的是不同的東西：日期不重複時，中間少一天，列數就比天數少，所以不是兩個一樣的數字互比。
+
+**第二次改（15:48，Andrew：拿掉）：** Andrew 問「中間少一天真的代表是錯的嗎？說不定只是因為某些原因跳過」。不一定是錯的；但不管原因是什麼，少掉的那天就是不知道放不放假（也不能用星期幾猜，補假、補班要靠這份檔才知道）。照 B 的同一個道理：載入時只檢查每一列本身一定要對的事，「我們需要的每一天都有」交給下游。留著的代價，是為了 1 天不知道的日子，整份 364 天都存不進去。
+
+現在 `whole_year`（第 50–60 行）只剩 ① 每一列都在那一年、② 日期不重複；第 46 行的說明改成「不要求整年，少的日子由下游對帳檢查」。
+
+| 檔案 | 原本：要整年 | B：中間不缺日子 | 現在：拿掉 |
+|---|---|---|---|
+| 官方改成 2/12～12/31，內容正確 | 擋下 | 通過 | 通過 |
+| 下載被截斷：1/1～8/15 | 擋下 | 通過 | 通過 |
+| 中間少了 7/4 | 擋下 | 擋下 | 通過，7/4 沒有資料 |
+| 同一天出現兩次 | 擋下（②） | 擋下（②） | 擋下（②） |
+| 2027 的日期混進 2026 的檔 | 擋下（①） | 擋下（①） | 擋下（①） |
+
+- **少的日子在哪裡抓：** 第 4 步（D31）的三來源對帳：YouBike 有資料的每一天，`calendar_day` 都要查得到。第 4 步做好之前，少的日子不會有人發現。
+- **面試會問：** 來源驗證該擋什麼、不該擋什麼？→ 擋「這份資料本身一定錯」的事（日期不是真的、星期對不上、同一天兩列、不是那一年）；「我們需要的資料齊不齊」是下游的需求，放在對帳。整份擋下會連對的資料一起丟掉，不確定是不是錯的，就不要在載入時擋。
+
+核對依據：2026-12-08 照 12/01 條直接改兩次（15:32、15:48 存檔），沒跑測試；上面的表是推出來的，沒有實跑。第 1、2 小節的表格和第 3 小節的行號已改成現在的存檔。本筆記不增加驗收完成數。
+
 ## 7. dbt
 
 ### 主題重點
@@ -2140,12 +3063,12 @@ same object: False
 - 讀表：原始表用 `{{ source('群組名', '表名') }}`，在 `sources.yml` 登記，`schema: public` 要明寫；dbt 自己建的 model 用 `{{ ref('檔名') }}`。`{{ }}` 讓 dbt 記下誰讀誰，才能擋壞資料、排順序、只跑受影響的部分、畫 lineage。
 - 名字三層：資料庫（`profiles.yml` 的 `dbname`）→ schema（原始表在 `public`，model 放 `profiles.yml` 寫的 `dbt`）→ 表。schema 有兩個意思：表的結構，或資料庫裡的資料夾；設定檔裡的 `schema:` 一律是資料夾。
 - 分層看用途：staging 清理每張來源表，是翻譯層；intermediate 是可重用的零件；mart 依需求組出給人用的表。需求來了先用零件組 mart，組不出來才補零件。
-- 沒寫 `materialized` 時，dbt 預設把 model 建成 view；view 存的是查詢，不是資料：每次有人查才重跑 SELECT，所以永遠是最新、但每次都重算。table 在 dbt build 時跑一次 SELECT、存下那一刻的結果，查詢快，但要重新 build 才看得到新資料。`materialized` 只決定 model 自己被建成什麼（view、table、incremental 第一次建表、ephemeral 不建），從哪裡讀看 `FROM` 裡的 `ref()`／`source()`。要像快取一樣存結果用 `materialized='table'`。incremental 第一次跑等於 table，之後每次只把 SELECT 選出的列寫進原表：沒有 `unique_key` 就直接附加，有 `unique_key` 加 delete+insert 就先刪同 key 再插入；選哪些列由 `is_incremental()` 裡的篩選決定，沒篩會重複寫入。
+- view、table、incremental 是 dbt 的建法（materialization），不是資料類型；沒寫 `materialized` 時預設建成 view。view 存的是查詢，不是資料：每次有人查才重跑 SELECT，所以永遠是最新、但每次都重算；上游的 view 被重建時，它會被 `drop … cascade` 連帶刪掉，所以讀它的模型要跟它在同一次執行裡建（nearest、mapping 的上游在另一輪重建，12/04 改成 table）。table 在 dbt build 時跑一次 SELECT、存下那一刻的結果，查詢快，但要重新 build 才看得到新資料；要像快取一樣存結果用 `materialized='table'`。incremental 第一次跑等於 table，之後每次只把 SELECT 選出的列寫進原表：沒有 `unique_key` 就直接附加，有 `unique_key` 加 delete+insert 就先刪同 key 再插入；選哪些列由 `is_incremental()` 裡的篩選決定，沒篩會重複寫入；SQL 的欄位改了要 `--full-refresh`。`materialized` 只決定 model 自己被建成什麼（ephemeral 不建），從哪裡讀看 `FROM` 裡的 `ref()`／`source()`（見 11/12 那則，含 12/04 補）。
 - watermark 是記錄「資料處理到哪裡」的值：用只會隨新資料變大的欄位（YouBike 用 `ingested_at`），處理完存下來、下次當起點，處理完再往後移。YouBike 的 mart 用 `(select max(last_ingested_at) from {{this}})` 每次現算，不是另一張表。
 - 增量找新資料看寫入時間（`ingested_at` 或已處理批次清單），不看 `slot_time`：dbt 已經算過較新的 slot 之後，舊 slot 的資料才寫進來（手動重跑、補跑），用 `slot_time` 篩會永遠漏掉，而且不會報錯。選到新資料後，用它的 `slot_time` 決定屬於哪個小時，用那個小時全部的樣本重算，再靠 key（站點＋小時）delete+insert 換掉舊列，所以舊的小時也會被更新。
 - 檢查三種：unit test（建之前，驗 SQL 邏輯）、contract（建的當下，驗欄位名稱與型別）、data test（建之後，驗真實資料）。檢查放在會出錯的那層；失敗會擋下游，但不刪資料。
 - unit test 的 yml：寫在 `unit_tests:` 底下，每個測試由 `name`、`model`（被測 model 的 `.sql` 檔名）、`given`（被測 model 直接讀的 `input`，加上手寫的 `rows`）、`expect`（從 `given` 手算的答案）組成；`given`、`rows` 這種可能有好幾個的地方用 `-` 開頭，只有一項也一樣。
-- 測增量 model 的 unit test：yml 寫兩張假的查詢結果，int 的「現在」和 mart 的「上一版」（`input: this`，開 `is_incremental: true` 時必填），讓 mart 真正的 SQL 跑一次再比 expect；watermark 每次只從 `this` 算一次，int 每列都跟它比（大於或等於就選，小於或 NULL 不動）。每筆測資都要對現行程式測到別筆測不到的情況（Andrew 2026-11-17）。
+- 測增量 model 的 unit test：yml 寫兩張假的查詢結果，int 的「現在」和 mart 的「上一版」（`input: this`，開 `is_incremental: true` 時必填），讓 mart 真正的 SQL 跑一次再比 expect；watermark 每次只從 `this` 算一次，int 每列都跟它比（大於或等於就選，小於或 NULL 不動）。每筆測資都要對現行程式測到別筆測不到的情況（Andrew 2026-11-17）。確認的方法：在副本把 model 改壞，看 test 是不是 FAIL 在那一列（12/04 B 的 test（二）改壞 9 種都抓到，見 D17 unit test 那則的 12-04 補）。
 - 對帳測試（singular test）：在 `dbt/tests/` 寫一段 SELECT，把「增量的 mart 和重算結果不一樣的列」查出來，dbt 自動數列數，0 列 PASS、有列 FAIL；它驗的是增量過程沒漏，公式本身對不對要靠手算答案的 unit test。每次 build 只比最近 2 天有樣本寫入的小時、每 30 天全量（Andrew 2026-11-18）；篩選要寫在 GROUP BY 之前，所以從 stg 讀樣本自己分組。
 - 測失敗情境用假來源表：放在自己的 schema（`schema.表`），用 `(like 來源表)` 照抄欄位（不抄資料、預設值、約束），fixture 建好要 commit，dbt 的連線才看得到；`drop schema … cascade` 連同 schema 裡的東西和建在它上面的物件一起刪，不動 `public`（D19，2026-11-23）。
 - 沒 commit 的 `alter table` 會拿著整張表最強的鎖（`AccessExclusiveLock`），別的連線連 `select` 都要等到它 commit；測試改完表要先 commit 再叫 dbt，否則測試等 dbt、dbt 等鎖，整個卡住（2026-11-23）。
@@ -2156,9 +3079,8 @@ same object: False
 - 目前的決定：`coverage` 與 `sample_count` 於 2026-11-13 拿掉（漏抓看 `run_status`）；mart 用 `ref` 讀 intermediate、不重算；新鮮度要不要放 mart 待 Andrew 決定。
 - dbt 失敗不會變成 Python 的例外，只會回傳結束碼 1：`subprocess.run` 預設不 raise（加 `check=True` 才會），D19 用 `assert returncode != 0` 加上錯誤訊息確認；正式環境由 Airflow 看結束碼，把 task 標成 failed。
 - 中斷安全靠交易加 watermark：mart 自己記上次寫到哪（最大的 `last_ingested_at`），整批寫入在同一個交易、最後才 COMMIT，中斷就整批不算、watermark 不動，下次從同一個位置重做；每列各自 commit 會讓 watermark 跳過還沒寫的舊列。delete+insert 管的是另一件事：mart 一小時一列、資料每半小時一批，同一站同一小時會被重寫，先刪再寫才不會變兩列。
-- watermark 已經是最新（這次沒有新資料）時，incremental 這次幾乎沒輸出，但表不會被清掉：SELECT 的結果只是「這次要換的那一批」，delete+insert 只刪表裡跟這批同 key 的列，再插入這批。用 `>=` 時，剛好等於 watermark 的列會再輸出一次，刪掉再插回一樣的內容；用 `>` 就是 0 列。真的會一直沒輸出的是空表：max 是 NULL，`>= NULL` 永遠不成立，所以第一次真的建置要加 `--full-refresh`（2026-12-03）。
-- 兩個來源、兩個排程寫同一張下游表時（B），不用「比最大值」，改成「比版本」：每個來源的載入時間各存一欄，增量時用 `not exists` 到 `{{this}}` 找站號、小時、兩個版本都一樣的列，找不到才重算。不怕晚 commit；代價是每輪要跟整張表比（見 12/04 那則）。
-- view、table、incremental 都是 dbt 的建法，不是資料類型：view 只存 SELECT、被查才算，上游被重建時會被 `drop … cascade` 連帶刪掉，所以讀它的模型要跟它在同一次執行裡建；table 每次整張重建；incremental 也是真的表，只換新的或變了的列，SQL 的欄位改了要 `--full-refresh`。nearest、mapping 的上游在另一輪重建，12/04 改成 table（見 12/04 那則）。
+- watermark 已經是最新（這次沒有新資料）時，incremental 這次幾乎沒輸出，但表不會被清掉：SELECT 的結果只是「這次要換的那一批」，delete+insert 只刪表裡跟這批同 key 的列，再插入這批。用 `>=` 時，剛好等於 watermark 的列會再輸出一次，刪掉再插回一樣的內容；用 `>` 就是 0 列。真的會一直沒輸出的是空表：max 是 NULL，`>= NULL` 永遠不成立，所以第一次真的建置要加 `--full-refresh`（2026-12-03，見 11/17「incremental 怎麼運作」那則的 12/03 補）。
+- 兩個來源、兩個排程寫同一張下游表時（B），不用「比最大值」，改成「比版本」：每個來源的載入時間各存一欄，增量時用 `not exists` 到 `{{this}}` 找站號、小時、兩個版本都一樣的列，找不到才重算。不怕晚 commit；代價是每輪要跟整張表比（見 12/04「載入時間怎麼設計」那則）。
 - yml 的 `description`：替 model 和欄位寫給人看的說明，dbt 解析時讀進 manifest，`dbt docs` 看得到；只寫看名字會誤解、或意思跟上游不一樣的欄位，用白話加例子；它不檢查任何東西（欄位名寫錯也不報錯，要檢查用 contract／test），而 yml 一寫壞整個專案都解析失敗（見本節 12/04「yml 的 description」那則）。
 
 ### 2026-11-10：sources.yml 是做什麼的，以及資料庫、schema、表三層名字
@@ -2495,16 +3417,19 @@ from "youbike_test"."dbt"."int_station_hourly_availability"
 
 核對依據：mart 的 SQL 讀自 2026-11-17 15:53 build 留下的 `dbt/target/run/youbike/models/marts/mart_station_hourly.sql`；四種值在測試庫的暫存專案實跑（dbt 1.12.6），Postgres 類型查自 `information_schema.tables`，跑完已刪除。ephemeral 嵌進下游是 dbt 的既定行為，這次沒有另外實跑下游。本筆記不增加驗收完成數。
 
-#### view 和 table 怎麼運作、差在哪（2026-11-17 補）
+#### view、table、incremental 怎麼運作、差在哪（2026-11-17 補；12/04 加上 incremental 那欄，以及「回來查某一段時間」「上游 view 被重建」「欄位改了」三列）
 
-| | view | table |
-|---|---|---|
-| 資料庫裡存什麼 | 只存那段 SELECT 的文字 | SELECT 跑出來的每一列資料 |
-| SELECT 什麼時候跑 | 每次有人查它的時候 | dbt build 的時候跑一次 |
-| 來源有新資料時 | 下次查詢就看得到 | 看不到，要重新 build 才會更新 |
-| 查詢的成本 | 每次都從來源重算一遍，資料越多越慢 | 直接讀存好的列，很快 |
-| build 的成本 | 只存文字，很快，跟資料量無關 | 要把整段 SELECT 跑完，資料越多越慢 |
-| 佔用空間 | 幾乎不佔 | 每一列都存在磁碟上 |
+| | view | table | incremental |
+|---|---|---|---|
+| 資料庫裡存什麼 | 只存那段 SELECT 的文字（VIEW） | SELECT 跑出來的每一列資料（BASE TABLE） | 同 table，也是真的表 |
+| SELECT 什麼時候跑 | 每次有人查它的時候 | dbt build 的時候整段跑一次，存成新表再換掉舊表 | 第一次跟 table 一樣；之後只跑 `{% if is_incremental() %}` 那段選出的列，換進原本的表（B 用 delete+insert） |
+| 來源有新資料時 | 下次查詢就看得到 | 看不到，要重新 build 才會更新 | 要重新 build，每次只補新的或變了的 |
+| 可以回來查某一段時間嗎 | 可以，查的當下從來源重算（來源表的歷史要還在） | 可以，讀存好的列 | 可以，讀存好的列 |
+| 查詢的成本 | 每次都從來源重算一遍，資料越多越慢 | 直接讀存好的列，很快 | 直接讀存好的列，很快 |
+| build 的成本 | 只存文字，很快，跟資料量無關 | 要把整段 SELECT 跑完，資料越多越慢 | 只算新的或變了的（前提是篩選條件真的讓它少讀） |
+| 佔用空間 | 幾乎不佔 | 每一列都存在磁碟上 | 每一列都存在磁碟上 |
+| 上游的 view 被 dbt 重建時 | 會被 `drop … cascade` 一起刪掉（見下面 12/04 補） | 不受影響 | 不受影響 |
+| SQL 的欄位改了 | 下次 build 就照新的 | 下次 build 就照新的 | 表結構不會自己改，要 `--full-refresh` |
 
 **實測：** 兩個 model 的 SELECT 完全一樣，只差 table 那個檔案第一行多了 `{{ config(materialized='table') }}`：
 
@@ -2552,6 +3477,83 @@ group by shop
 **怎麼選：** 業界常見的做法是，輕量的整理層（例如 staging）用 view；會被頻繁查詢、計算又重的 mart 存成 table 或 incremental。
 
 核對依據：上面的輸出是 2026-11-17 在測試庫的暫存專案實跑（dbt 1.12.6）；查詢計畫用 `EXPLAIN`，儲存內容查自 `pg_views` 與 `pg_stat_user_tables`，跑完已刪除。第 6 步的 view 定義原本分成四行，這裡合成一行。本筆記不增加驗收完成數。
+
+#### view 會被上游的重建連帶刪掉；incremental 改欄位要 full refresh；怎麼選（2026-12-04 補）
+
+問題（Andrew 12/04）：「3,4為什麼要改成table?」「那什麼情況適合用view?」「incremental是一種資料類型？所以類似table可以隨時查到？」「為什麼hourly這種資料用view?我以為他更像是table(就是我要知道特定時間段時可以回來查）」「你掃我的code base判斷一下是不是有某些view可以改成table，然後view/table/incremental的差異，幫我寫入筆記」
+
+結論：**view、table、incremental 都是 dbt 的「建法」（materialization），不是資料類型。** view 只存一段 SELECT，被查的時候才算；table 和 incremental 在資料庫裡都是真的表，差在 dbt 每次怎麼更新：table 整張重建，incremental 只換新的或變了的列。三種一起比見上面那張表（11/17 補，12/04 加上 incremental 那欄與三列），incremental 怎麼找新資料見 2026-11-17 那則；這段補 view 會被連帶刪掉、incremental 改欄位要 full refresh、怎麼選，以及專案裡的 view 要不要改。
+
+正式庫 12/04 查 `information_schema.tables`：`mart_station_hourly`、B（`mart_station_hourly_youbike_merge`）是 `BASE TABLE`；`stg_youbike_snapshot`、`stg_weather_observation`、`int_station_hourly_availability`、`int_weather_station_hourly` 是 `VIEW`。12/04 中午也用唯讀連線查了 `int_weather_station_hourly`（view）12/04 08:00–11:00 這段，三個小時各 876 站，view 一樣可以回來查任何一段時間。
+
+##### 1. view 會被上游的重建連帶刪掉（實測）
+
+dbt 重建 view 的步驟在 dbt-core 的 `materializations/models/view.sql`：先建 `__dbt_tmp`，第 52 行把舊的改名成 `__dbt_backup`，第 55 行把新的改成正式名字，第 66 行刪掉 backup；刪的語法在 `relations/view/drop.sql` 第 13 行：`drop view if exists … cascade`。PostgreSQL 的 view 認的是「建它的時候用的那個物件」，舊的被 cascade 刪掉時，建在它上面的 view 跟著被刪；用它建出來的 table 已經把結果存成資料，不受影響。
+
+測試庫的暫存 schema 實跑（`stg` 像 `stg_youbike_snapshot`；`child_view`、`child_table` 像改之前、改之後的 nearest、mapping）：
+
+```text
+## before: child_table=TABLE, child_view=VIEW, src=TABLE, stg=VIEW
+## rebuild stg the way dbt does it
+   create view stg__dbt_tmp as select id, v from src
+   alter view stg rename to stg__dbt_backup
+   alter view stg__dbt_tmp rename to stg
+   drop view if exists stg__dbt_backup cascade
+   NOTICE: drop cascades to view notes_cascade_demo.child_view
+## after:  child_table=TABLE, src=TABLE, stg=VIEW
+## select from child_table: [(1, 20), (2, 40)]
+## select from child_view: UndefinedTable - relation "notes_cascade_demo.child_view" does not exist
+```
+
+- 重建 `stg` 之後，`child_view` 不見了，查它報 `relation … does not exist`；`child_table` 還在，資料也在。
+- 同一次 dbt 執行裡，上游重建完會接著重建下游的 view，所以平常看不出來；**上游和下游不在同一次執行裡建**時，下游的 view 就會消失，直到下次它自己被建。
+- **放回 YouBike：** `int_station_weather_nearest`、`int_station_weather_mapping` 原本是 view，建在 `stg_youbike_snapshot` 上。`stg_youbike_snapshot` 每 :00、:30 由 YouBike 那輪重建，nearest、mapping 卻在 :20 由氣象 DAG 讀。12/04 11:30 那輪跑完，11:47 查正式庫這兩個已經不存在。所以照 2026-12-03 約 20:13 的決定，12/04 改成 table。
+
+##### 2. incremental 改欄位要 full refresh
+
+- dbt-core `materializations/models/incremental/incremental.sql` 第 15 行：`on_schema_change` 沒設時是 `ignore`；第 55–57 行：這時插入用的是**正式庫那張表現在的欄位**。
+- SQL 少一欄（12/04 B 拿掉 `last_ingested_at`）：表還有那欄、SQL 沒有，下一次增量插入就失敗。SQL 多一欄：表沒有那欄，新欄位被默默丟掉，不會報錯。
+- 改了 incremental 的欄位或算法，要 `dbt run --select 模型 --full-refresh` 重建一次。用 `run` 不用 `build`：`build` 會先跑 unit test，用到 `this` 的 test 從資料庫現在那張表讀欄位，表還是舊欄位時會報 `Invalid column name`。
+
+##### 3. 怎麼選
+
+適合 view：
+1. 讀它的模型跟它在同一次 dbt 執行裡建：上游重建、把它刪掉的那一刻，同一次執行會馬上把它建回來。
+2. 只會被讀一兩次，或計算很簡單（只是選欄位、改名、轉型）。
+3. 要永遠最新，又不想另外排程更新它。
+4. 不想佔空間。
+
+改 table：計算重又會被反覆讀（例如之後給 Metabase 查）；上游跟它不在同一次執行裡建；要一份固定的結果、不跟著來源變。
+
+改 incremental：資料大、每次只想處理新的或變了的列（`mart_station_hourly`、B）。
+
+##### 4. 專案裡的 view 要不要改 table（12/04 掃 `dbt/models`）
+
+| 模型 | 誰讀它、在哪一輪 | 判斷 |
+|---|---|---|
+| `stg_youbike_snapshot` | `int_station_hourly_availability`（:00/:30 同一輪）；nearest、mapping（:20） | 不改。只選欄位；改成 table 等於每半小時把 `response`（12/03 約 537 萬列、1.7 GB）整張複製一份到 WD_BLACK。nearest、mapping 已經是 table，它被重建也刪不到它們 |
+| `stg_weather_observation` | nearest、`int_weather_station_hourly`（:20 同一輪） | 不改。只選欄位，資料小 |
+| `int_station_hourly_availability` | `mart_station_hourly`（:00/:30 同一輪） | 不改成 table：下面的效能問題，改 table 解決不了 |
+| `int_weather_station_hourly` | B（:20 同一輪） | 現在不改：天氣資料小。它每次被讀都把全部觀測重排一次，累積幾個月後會變重，到時改 incremental |
+
+**順帶發現的效能問題（改 table 解決不了）：** `mart_station_hourly` 的增量條件 `last_ingested_at >= (select max(last_ingested_at) from {{this}})` 套在小時統計**分組之後**（`last_ingested_at` 是 `max(ingested_at)`）。測試庫 `EXPLAIN`：
+
+```text
+HashAggregate  (cost=3574.97..3738.82 rows=2185 width=57)
+  Group Key: response.station_id, date_trunc('hour'::text, response.slot_time, 'UTC'::text)
+  Filter: (max(response.ingested_at) >= (now() - '01:00:00'::interval))
+  ->  Seq Scan on response  (cost=0.00..2100.28 rows=65542 width=33)
+```
+
+`Filter` 在 `HashAggregate` 裡，`Seq Scan on response` 沒有任何條件：每次都先把 `response` 整張讀完分組，最後才丟掉舊的小時。所以 :00、:30 那輪每次都掃整張 `response`；把 int 改成 table 一樣要整張算。要省得在分組**之前**先過濾（只算有新資料的那幾個小時），跟 D54 的索引一起處理。
+
+##### 5. 面試怎麼問
+
+- 「dbt 的 materialization 怎麼選？」→ 看被讀幾次、計算成本、要多新、上游是不是同一次建；staging 用 view，mart 用 table 或 incremental。
+- 「incremental 模型加了一個欄位，跑完表裡卻沒有，為什麼？」→ `on_schema_change` 預設 `ignore`；要 `--full-refresh`，或設 `append_new_columns`、`sync_all_columns`。
+- 「下游的 view 為什麼突然不見？」→ 上游被重建時用 `drop … cascade` 刪舊的，建在舊物件上的 view 一起被刪；讓它們在同一次執行裡建，或改成 table。
+
+核對依據：2026-12-04 實查。dbt-core 1.12.6 安裝檔（`Youbike/.venv-dbt`）的 `view.sql`、`view/drop.sql`、`incremental.sql`；第 1 小節在測試庫的暫存 schema `notes_cascade_demo` 實跑，跑完已刪除；正式庫的物件類型、11:47 nearest 與 mapping 不存在、`int_weather_station_hourly` 那段查詢，都用唯讀連線；`EXPLAIN` 在測試庫跑（`dbt.int_station_hourly_availability`，資料比正式庫少，計畫的形狀一樣）。
 
 ### 2026-11-13：staging、intermediate、mart 怎麼分工，需求來了改哪一層；mart 怎麼寫
 
@@ -3199,6 +4201,86 @@ A 一筆都沒選到，只有 B 選到晚到的那筆。
 
 核對依據：兩段 SQL 的輸出是 2026-11-17 在 youbike_test 實跑的唯讀查詢（只用 `values`，沒有建表）；文件依據是當日現行的 dashboard HTML D16 列與 platform_spec。本筆記不增加驗收完成數。
 
+#### watermark 已經是最新時，incremental 這次幾乎沒輸出，表也不會被清掉（2026-12-03 補）
+
+問題：B（`dbt/models/marts/mart_station_hourly_youbike_merge.sql`）第 29–33 行是：
+
+```sql
+select *
+from merge
+{% if is_incremental() %}
+where last_ingested_at >= (select max(last_ingested_at) from {{this}})
+{% endif %}
+```
+
+如果上次的 watermark 已經是最晚的（這次沒有新資料），這個 model 不就沒輸出了？
+
+（12/03 23:15 起 B 改成比版本，12/04 也拿掉了 `last_ingested_at`，B 已經不用這種寫法，見 12/04「載入時間怎麼設計」那則。這則講的道理仍適用 `mart_station_hourly.sql` 第 9–11 行。）
+
+**一句話：** 會幾乎沒輸出，但這是正常的，表不會被清掉。沒有新資料，本來就沒東西要更新。
+
+##### 1. 輸出是「這一批」，不是整張表
+
+SELECT 出來的是「這次要換的那一批」，不是整張表（見上面一句話：先放進暫存表，再照 delete+insert 換進原表）。這批是空的，就是什麼都不刪、什麼都不插，表裡原本的列全部留著。
+
+##### 2. 第 32 行是 `>=`，不會真的變空
+
+剛好等於 watermark 的那幾列（上次最後進來的那批）會再輸出一次，被刪掉後插回一模一樣的內容，表不變。上面的 inc_filtered、inc_keyed 用的是 `>`，所以 run 3（沒有新資料）是 `INSERT 0 0`。
+
+##### 3. 最小例子（實跑）
+
+情境：上次跑完表裡有 3 列，最大的 last_ingested_at 是 10:10；這次上游沒有新資料。
+
+```sql
+with this_table(station_id, slot_hour, temperature, last_ingested_at) as (   -- 上次跑完、表裡已經有的（像 {{this}}）
+    values ('S1', timestamptz '2026-11-30 08:00+08', 20.0, timestamptz '2026-11-30 09:10+08'),
+           ('S1', timestamptz '2026-11-30 09:00+08', 21.0, timestamptz '2026-11-30 10:10+08'),
+           ('S2', timestamptz '2026-11-30 09:00+08', 22.0, timestamptz '2026-11-30 10:10+08')
+),
+merge as (          -- 像 B 第 19–28 行：這次上游算出來的。沒有新資料，所以跟上次一模一樣
+    select * from this_table
+),
+batch as (          -- 像 B 第 29–33 行：這次 model 的輸出
+    select * from merge
+    where last_ingested_at >= (select max(last_ingested_at) from this_table)
+),
+after_run as (      -- 像 B 第 4、5 行的 delete+insert：表裡跟 batch 同 station_id＋slot_hour 的先刪掉，再插入 batch
+    select * from this_table t
+    where not exists (select 1 from batch b where b.station_id = t.station_id and b.slot_hour = t.slot_hour)
+    union all
+    select * from batch
+)
+select which, station_id, to_char(slot_hour, 'HH24:MI') as slot_hour, temperature,
+       to_char(last_ingested_at, 'HH24:MI') as last_ingested_at
+from (select '1 batch' as which, * from batch
+      union all
+      select '2 after_run' as which, * from after_run) x
+order by which, station_id, slot_hour;
+```
+
+輸出：
+
+| 哪一份 | station_id | slot_hour | temperature | last_ingested_at |
+|---|---|---|---|---|
+| 這次的輸出（batch） | S1 | 09:00 | 21.0 | 10:10 |
+| 這次的輸出（batch） | S2 | 09:00 | 22.0 | 10:10 |
+| 跑完後的表 | S1 | 08:00 | 20.0 | 09:10 |
+| 跑完後的表 | S1 | 09:00 | 21.0 | 10:10 |
+| 跑完後的表 | S2 | 09:00 | 22.0 | 10:10 |
+
+- 這次的輸出只有剛好等於 10:10 的兩列。
+- 跑完後的表還是那 3 列。S1 08:00 不在這次的輸出裡，所以沒被刪。
+- 同一次也把 `>=` 換成 `>` 跑了：這次的輸出是 0 列，跑完後的表一樣 3 列。
+
+##### 4. 真的會出問題的「沒輸出」：空表
+
+表存在、但是空的，例如檢查時用 `dbt run --empty` 先建的空表：
+
+- max(last_ingested_at) 是 NULL，`>= NULL` 永遠不成立。每次都 0 列，表會一直是空的。
+- 所以第一次真的建置要加 `--full-refresh`：`is_incremental()` 變成 false，第 31–33 行整段不加，整張表從頭算。
+
+核對依據：2026-12-03 在測試庫用唯讀連線實跑上面的 SQL（只用 VALUES，不讀寫任何表），dbt 沒有跑；delete+insert 是用「先刪同 key、再插入」的 SELECT 模擬的，dbt 真正送的 SQL 見上面。空表那點沒有實跑，依據是 NULL 比較的規則與 12/02 模式 A 檢查的紀錄。行號是 B 12/02 19:49 的存檔。本筆記不增加驗收完成數。
+
 ### 2026-11-17：D17 增量 mart 的 unit test：input、this、watermark 怎麼對上
 
 **一句話：** unit test 用 yml 寫的兩張假查詢結果（int 的「現在」、mart 的「上一版」也就是 `this`），讓 mart 真正的 SQL 跑一次，檢查它選出來的列；每筆測資都要對現行程式測到別筆測不到的情況。
@@ -3268,6 +4350,28 @@ build 輸出 `mart_station_hourly::測試名` 裡，`::` 前面就是 model，�
 **2026-11-18 補充：** 助理一度代寫「重跑沒有新資料」的 unit test：等於 watermark 的那列和第一個測試的邊界列重複；比 watermark 舊的那列守的是「只處理新資料」（就算壞了，結果仍然正確，只是變成每次全部重算），跟重跑正確與否無關。Andrew 說「一樣規則下重跑一定是完全一樣」，判定多餘，已拿掉。D17 剩缺小時不補與對帳兩個測試。同日 Andrew 再決定，缺小時不補也不另寫測試，改用上表的證據，**D17 只剩對帳測試**。
 
 核對依據：this 被換成假資料、`model:` 寫錯、拿掉 this，以及四筆各自抓不抓得到錯，都在 2026-11-17 晚上用 scratchpad 副本實跑（youbike_test 裡的獨立 schema，跑完已刪）；專案的 dbt build 6/6 PASS。mart unit test 的 `this` 與 expect 由 Andrew 要求助理補完。
+
+#### 用改壞的副本確認每筆測資都有用（2026-12-04 補）
+
+12/04 檢查 B 的 test（二）`new_or_changed_versions_reprocessed`：在助理 scratchpad 的 dbt 副本把 B 第 32–39 行改壞 9 種，每種只跑 B 的 unit test（`dbt test --select "mart_station_hourly_youbike_merge,test_type:unit"`，測試庫）：
+
+| 改壞的寫法 | test（二）的結果 |
+|---|---|
+| 拿掉 not exists | 多出 08:00 那列 |
+| not exists 漏比天氣版本 | 少 09:00 那列 |
+| 比最大值（watermark） | 少 09:00 |
+| 往前多抓 1 小時 | 少 09:00 |
+| not exists 漏比 YouBike 版本 | 少 10:00 |
+| 只存一欄 greatest | 少 10:00 |
+| not exists 漏比站號 | 少 11:00 |
+| 只挑 B 裡已有、版本不同的列 | 少 11:00 |
+| 兩個版本欄放反 | 多 08:00，09:00–11:00 的版本欄對不上 |
+
+- 9 種都 FAIL，而且少的或多的那列，正好是 test 註解寫「這列在防什麼」的那列：每筆測資各抓一種錯。test（一）9 種都 PASS，因為它不管增量。
+- 改壞要在副本做，不動專案的檔；只跑 unit test，不建表。
+- 業界叫 mutation testing：故意把程式改壞，test 沒 FAIL，就表示那筆測資沒在保護什麼。
+
+核對依據：2026-12-04 實跑（dbt-core 1.12.6、youbike_test）；行號是 B 12/04 12:09 的存檔。
 
 ### 2026-11-18：D17 對帳測試：比什麼、為什麼只比兩天、SQL 怎麼寫、dbt 怎麼判斷
 
@@ -4088,567 +5192,6 @@ dbt 把這兩個值換成一段時間（`{count: 90, period: minute}` → `timed
 核對依據：2026-11-24 實跑。咖啡店的 task 用 Airflow 的 `BashOperator` 直接執行，沒經過排程器；dbt 只連測試庫，用的 schema 跑完已刪。選到哪些表、改名、搬位置、`source:monthly` 在專案 dbt 的副本跑，用假連線、沒連資料庫。`set -a` 是獨立小例子。專案那條完整指令沒有在正式庫跑過，當時 `sources.yml` 還讀不起來。`count` 和 `period` 那節：表格裡的結果是用 `dbt parse` 和 `dbt source freshness` 在測試庫跑的，schema 跑完已刪；5400 秒和「剛好 90 分鐘」是在 Python 直接用 dbt 自己的類別（`FreshnessThreshold`）算的，不是 dbt 指令跑出來的。
 
 
-### 2026-11-26：氣象來源模型：字串怎麼變數字、記號（-99）怎麼處理、TypeAdapter 在做什麼
-
-**一句話：** 氣象回應的值全是字串；型別寫什麼，pydantic 就轉成什麼。`-99`、`X` 這類記號不是數字，要在轉換之前先換成 `None`，記號本身另外記下來。
-
-問題（Andrew 11/26 依序問）：BeforeValidator 只處理 N/A，數字誰轉？那字串怎麼辦？源頭都是字串嗎？哪些要變 float？TypeAdapter 在幹嘛、為什麼不是放 float？那個函式需要嗎、寫在哪？經緯度為什麼不用？代碼是什麼意思？-99 不就是負數？不轉成 float 不是更糟？-99 為什麼不會被當負數？有意義的記號怎麼保留？欄位變兩倍佔空間值得嗎？能不能跳過、另外記？Optional 碰到 None 是跳過嗎？計算時怎麼處理？要不要用 Enum、值要不要改成 1、2、3？
-
-#### 1. 字串轉數字是 pydantic 做的
-
-- `BeforeValidator(函式)` 在 pydantic 轉型別**之前**先跑。函式只把記號換成 `None`，其他原樣交出去。
-- 接著 pydantic 照型別轉：`Optional[float]` 把 `'12.5'` 轉成 `12.5`；轉不了就報錯（`'abc'` → `float_parsing`）。
-- `strict=True` 會禁止字串轉數字（`float_type`），氣象模型不能開。
-- 11/24 那份回應的 26,288 個值全是字串。YouBike 的數字本來就是數字，所以那邊能開 strict。
-
-```text
-'12.5'  函式交出 '12.5' → pydantic 轉成 12.5
-'-99'   函式交出 None   → 收下 None
-'-3.2'  函式交出 '-3.2' → -3.2（真的負溫度照常保留）
-```
-
-#### 2. 哪些欄位轉什麼
-
-| 變成什麼 | 欄位 | 型別 |
-|---|---|---|
-| 數字，記號變 None | 氣溫、濕度、風速、氣壓、當日降水 | `Annotated[Optional[float], BeforeValidator(...)]` |
-| 數字，沒有記號 | WGS84 經緯度 | `float`（官方文件這兩欄沒有特殊代碼，876 站都轉得過去） |
-| 帶時區的時間 | 觀測時間、官方發布時間 | `AwareDatetime` |
-| 不動 | 站號 | `str`（`int("00123")` → `123`，前面的 0 會不見；很多站號有英文） |
-
-#### 3. class 和 TypeAdapter 的分工
-
-- class（例如 `Weather_Station`）只描述「一站」；每個欄位的型別都寫在 class 裡。
-- TypeAdapter 把同一套規則套到「一整串」：效果等於自己跑 `[Weather_Station.model_validate(d) for d in data]`，再加上清單本身的規則 `Field(min_length=1)`。
-- TypeAdapter 裡放什麼型別就檢查什麼。放 `Optional[float]` 意思會變成「整份回應是一個數字」，要放 `List[Weather_Station]`。
-- `Annotated[型別, 附加規則]` 兩處都會出現：欄位那裡附的是換記號的函式，清單那裡附的是「至少一站」。
-
-```text
-Product.model_validate(data)                      → 報錯 model_type（整串丟給「一件」的 class）
-TypeAdapter(List[Product]).validate_python(data)  → [Product(...), Product(...)]
-```
-
-#### 4. 記號（sentinel value）
-
-官方文件 V1.05 的特殊代碼：
-
-| 記號 | 意思 | 會出現在 |
-|---|---|---|
-| `-99` | 缺值或資料異常 | 五個要素 |
-| `X` | 儀器故障 | 五個要素 |
-| `T` | 雨跡：有下雨，少到量不出來 | 只有降水 |
-| `-98` | 連續 6 小時無降水 | 只有降水 |
-
-11/24 那份只出現 `-99`（每個要素 24–28 站）。`T` 其實是「有下雨」，`-98` 是「最近 6 小時沒下」、不等於「今天都沒下」，要不要當 0 到 D25 再定。（2026-12-01 定案：都不轉。Andrew：T 接近 0 但不是 0，不可以轉成 0；-98、-99、X 也留 NULL，看記號欄分辨。）
-
-`-99` 能轉成數字，問題是意思錯：
-
-```text
-三站平均：-99 存成數字 → -21.5
-          存成 NULL    → 17.2
-```
-
-函式比對的是字串：`'-99'` 對到記號就換成 `None`，`'-3.2'` 對不上就放行。不能用「小於 0」判斷。
-
-#### 5. Optional 與 NULL 怎麼算
-
-- `Optional[float]` = float 或 None。收到 `None` 是收下，不是跳過；欄位整個不見還是報 `missing`。
-- SQL：`avg`、`max` 跳過 NULL；`count(*)` 數列（3）、`count(欄位)` 數有值的（2）；`NULL + 1` 還是 NULL；`where t > 15` 不含 NULL。
-- Python：`sum([17.8, 16.6, None])` → `TypeError`，要先排除 `None`。
-
-#### 6. 記號的意思怎麼留：最後改成明細表
-
-| 存法 | 一天（876 站 × 24 小時，只算五個要素的欄位） |
-|---|---|
-| 數字＋整份原字串 | 2.26 MB |
-| 數字＋只存記號 | 1.63 MB |
-| 只有數字 | 1.56 MB |
-
-最後定案（Andrew 11/26）：主表的數字遇到記號放 NULL、不存原字串；另開**記號明細表**，一個記號一列（raw_id、站號、觀測時間、要素、記號）；再一張**記號說明表**（記號 → 意思）。11/24 那份會有 130 列明細（876 站裡 37 站帶記號）。同站同小時更新時，明細也要一起改。表名別叫 error，`T`、`-98` 不是錯誤。
-
-#### 7. 用 Enum 寫記號清單
-
-```python
-class PayCode(str, Enum):      # 值是字串，所以繼承 str
-    CARD_DECLINED = "-1"
-    BANK_TIMEOUT = "X"
-```
-
-```text
-PayCode("-1") → PayCode.CARD_DECLINED；.name 'CARD_DECLINED'；.value '-1'
-code: Optional[PayCode] 收到 'abc' → 報錯 enum（官方出新記號會當場發現）
-```
-
-- 值用官方記號，不改成 1、2、3：名字已經負責看得懂；改成數字要多一份對照表（`Renumbered('-1')` → `ValueError`）；raw 和明細才對得上；D23 要求保留來源的記號。
-- Python 3.9 沒有 `StrEnum`，要寫 `class X(str, Enum)`。
-- 同一個值讀兩次：數字欄掛「記號換成 None」，記號欄掛「是記號才留下」，兩個函式都從 Enum 取記號清單。
-
-核對依據：2026-11-26 實跑。Pydantic 2.13.5 範例在 Youbike/.venv（Python 3.9.6）；SQL 範例在 youbike_test 唯讀查詢或臨時表，跑完 rollback；記號與數量來自 11/24 下載的官方回應與官方文件 V1.05；空間數字是臨時表實測。
-
-### 2026-11-26：座標怎麼抓：AliasPath 字串找鍵、數字拿位置；照位置拿 WGS84，再用 coordinate_name 比對名稱
-
-**一句話：** JSON 讀進 Python 就是一層層的 dict 和 list。`AliasPath` 每一格往下走一層：字串在 dict 找鍵，數字在 list 拿位置（從 0 算）。`Coordinates` 是 list，WGS84 在 index 1，所以照位置拿；再用 `coordinate_name: Literal["WGS84"]` 比對那一組的名稱，順序一換就當場報錯。
-
-問題（Andrew 11/26 依序問）：第 17–18 行每站都失敗，該怎麼抓？`AliasPath("GeoInfo", "Coordinates")["StationLongitude"]` 可以嗎？建議怎麼抓？資料有好幾層也能用小 class 嗎？是不是就不需要 AliasPath？第 17–18 行能不能直接改成 `alias=`？能不能透過拆解直接抓，一定要另外寫 function 嗎？`Coordinates` 下面不是 JSON 嗎，這樣抓得到？完整資料格式長怎樣？`1` 是 index 嗎？AliasPath 是數字當 index、字串當階層去比對？`coordinate_name` 是不是多餘？
-
-#### 1. 完整資料格式：哪裡是 dict、哪裡是 list
-
-11/24 那份真實回應，第一站展開（`{ }` 是 dict，`[ ]` 是 list）：
-
-```text
-{                                              dict
-  "cwaopendata": {                             dict
-    "sent": "2026-11-24T19:28:05+08:00",       官方發布時間（第 4 步比新舊用）
-    "dataid": "O-A0001-001",
-    ...（identifier、sender、status、msgType、scope）
-    "dataset": {                               dict
-      "Station": [                             list：876 站
-        {                                      dict：一站（模型讀這一層）
-          "StationName": "崇德",
-          "StationId": "C0TB40",
-          "ObsTime": {"DateTime": "2026-11-24T19:00:00+08:00"},
-          "GeoInfo": {
-            "Coordinates": [                   list：兩組座標
-              {"CoordinateName": "TWD67", "CoordinateFormat": "decimal degrees",
-               "StationLatitude": "24.167948", "StationLongitude": "121.649251"},   ← index 0
-              {"CoordinateName": "WGS84", "CoordinateFormat": "decimal degrees",
-               "StationLatitude": "24.166144", "StationLongitude": "121.657414"}    ← index 1
-            ],
-            "StationAltitude": "8.0", "CountyName": "花蓮縣", "TownName": "秀林鄉", ...
-          },
-          "WeatherElement": {
-            "Weather": "陰", "Now": {"Precipitation": "5.5"},
-            "WindDirection": "268.0", "WindSpeed": "1.7", "AirTemperature": "17.8",
-            "RelativeHumidity": "79", "AirPressure": "1020.7",
-            "GustInfo": {...}, "DailyExtreme": {...}
-          }
-        },
-        …其餘 875 站，格式一樣
-      ]
-    }
-  }
-}
-```
-
-- 整份只有兩個 list：`Station`（876 站）和 `Coordinates`（兩組座標），其他都是 dict。
-- 值全是字串，連數字也是（`"17.8"`、`"79"`）。
-
-#### 2. AliasPath 怎麼往下走
-
-- 每一格照順序往下走一層：**字串**在這層的 dict 找鍵；**數字**在這層的 list 拿位置（index，從 0 算）。格數不限。
-- JSON 讀進來就是 dict 和 list，所以 `Coordinates` 底下抓得到。真實資料第一站一步一步走：
-
-```text
-station               → dict
-["GeoInfo"]           → dict
-["Coordinates"]       → list   兩組座標
-[1]                   → dict   WGS84 那組
-["StationLatitude"]   → str    '24.166144'
-```
-
-- 型別要對上那一層：在 list 上用字串就找不到。原本第 17–18 行 `AliasPath("GeoInfo", "Coordinates", "CoordinateName", "StationLatitude")` 在 list 上找 `"CoordinateName"`，876 站 × 2 欄 = 1,752 個 `missing`。
-- `index 1` 不是網站給的數字：是打開資料看到 WGS84 排第二。
-- `alias=` 只看這一層的鍵（例如 `alias="StationId"`）；要往下走好幾層才用 `AliasPath`（例如 `AliasPath("ObsTime", "DateTime")`）。
-
-#### 3. 行不通的寫法
-
-```text
-AliasPath("GeoInfo", "Coordinates")["StationLongitude"]
-→ TypeError: 'AliasPath' object is not subscriptable（AliasPath 只是路線說明，不是資料）
-
-資料["GeoInfo"]["Coordinates"]["StationLongitude"]
-→ TypeError: list indices must be integers or slices, not str（list 只能用位置取）
-
-第 17 行直接改成 alias="StationLatitude"
-→ missing：站這一層只有 StationName、StationId、ObsTime、GeoInfo、WeatherElement 五個鍵
-```
-
-#### 4. 抓法比較
-
-| 做法 | 要不要另外寫 function | 順序換了 |
-|---|---|---|
-| 只照位置拿 index 1 | 不用 | 默默拿到 TWD67（這站兩組差約 800 公尺），不報錯 |
-| **照位置拿＋`coordinate_name` 比對名稱（採用）** | 不用，三行都是拆解 | 當場報錯 |
-| 整個 list 讀進來，交給小 class，再用 `next()` 挑名字 | 要（property） | 照樣拿對 |
-
-#### 5. 採用的寫法（Andrew 11/26 選，請助理代寫）
-
-```python
-from typing import Annotated,List,Literal,Optional        # 第 1 行加 Literal
-
-class Weather_Station(BaseModel):
-    ...
-    Latitude: float = Field(validation_alias=AliasPath("GeoInfo", "Coordinates", 1, "StationLatitude"))       # 第 17 行
-    Longitude: float = Field(validation_alias=AliasPath("GeoInfo", "Coordinates", 1, "StationLongitude"))     # 第 18 行
-    coordinate_name: Literal["WGS84"] = Field(validation_alias=AliasPath("GeoInfo", "Coordinates", 1, "CoordinateName"))  # 第 19 行
-```
-
-- 站上直接有扁平的 `Latitude`、`Longitude`，形狀跟 YouBike 的模型一樣；但名稱大小寫不同（YouBike 是 `latitude`、`longitude`），照 YouBike 類推寫 `站.latitude` 會 `AttributeError`。
-- 字串 `'24.166144'` 變成數字，是因為欄位寫 `float`。
-
-#### 6. coordinate_name 的用法：比對名稱
-
-- `Literal["WGS84"]` 的意思是「這一格只能是 `"WGS84"`」。收到別的字（`"TWD67"`、`"WGS 84"`）就報 `literal_error`。
-- 照位置拿 index 1，靠的是「第二組一定是 WGS84」；第 19 行讀同一個位置的 `CoordinateName` 來比對，確認這件事。
-- 它存下來的值永遠是 `"WGS84"`，工作是檢查，不是存資料；但 `model_dump()` 會帶出這一欄，寫進資料表時要自己挑欄位，或在欄位加 `exclude=True` 讓它不進 dump（待 Andrew 決定）。
-- 真實資料第一站把兩組順序對調後實跑：
-
-```text
-拿掉第 19 行  → 24.167948 121.649251（這是 TWD67 的值，沒報錯）
-有第 19 行    → literal_error ('GeoInfo', 'Coordinates', 1, 'CoordinateName')
-```
-
-- 驗證結果：876 站通過，經緯度和原始資料裡名稱是 WGS84 那組逐站一致；五種壞資料都在驗證時就失敗：兩組順序對調、只剩 TWD67、座標清單是空的、沒有 `Coordinates`、名稱拼成 `"WGS 84"`。
-- 代價：官方哪天換了順序，這種寫法會當場失敗，要改程式；要不要留第 19 行由 Andrew 決定。
-- 已知限制（修完再審找到，待 Andrew 決定）：只檢查 index 1，index 0 不看；兩組都標 WGS84 時會默默取 index 1（官方格式不會這樣，11/24 那份 876 站都是 TWD67、WGS84）。經緯度收得下 `true`（變成 1.0）、`"NaN"`、`"Infinity"`；之後資料表的範圍 CHECK 擋得到 NaN、inf 和超出範圍的值，擋不到 `true`，要不要在 Python 先擋 bool 再決定。
-
-#### 7. 第一版寫法（已換掉）
-
-一開始是「整個 list 讀進來（`List[小 class]`）＋ `wgs84` property 用 `next()` 挑名字」。事後審查找到兩個缺口：少了 WGS84（只剩 TWD67 或清單是空的）也能通過驗證，到取 `.wgs84` 時才出錯；站上沒有扁平的經緯度，`model_dump()` 還會帶出 TWD67。Andrew 問「能不能透過拆解直接抓」，改成第 5 節的寫法，兩個缺口都在驗證時擋下。
-
-核對依據：2026-11-26 實跑。Pydantic 2.13.5、Python 3.9.6（Youbike/.venv）；真實資料是 `Youbike/data/raw/weather/O-A0001-001_20261124_1928.json`（11/24 下載的官方回應）；驗證腳本在助理的 scratchpad，不在專案內。
-
-### 2026-11-26：`List[Weather_Station]` 要不要跟 JSON 完全一樣：多的忽略，少的整份失敗
-
-**一句話：** class 有寫的欄位，JSON 一定要有而且要對；JSON 多出來的欄位直接忽略。清單裡只要有一站少了必填欄位，整份就失敗。
-
-問題（Andrew 11/26）：`List[Weather_Station]` 這一步，是必須完全符合 `Weather_Station` 的格式嗎？JSON 的欄位看起來比這個 class 多很多。
-
-#### 1. 在檔案的哪裡
-
-- `src/extract/weather_model.py` 有兩處 `List[Weather_Station]`，行為相同：清單裡每一站都用第 13 行的 `Weather_Station` 檢查一次。
-  - 第 33 行 `Weather_Stations`：TypeAdapter，直接收站的清單。
-  - 第 38 行 `stations`：外層模型 `Weather_Response`（第 36 行起）的欄位，從整份回應的 `cwaopendata → dataset → Station` 讀進來。
-- 第 14 行 `model_config = ConfigDict()` 沒有設定 `extra`，用的是預設的「忽略多的」。
-
-#### 2. 規則
-
-| JSON 的情況 | 結果 |
-|---|---|
-| 多了 class 沒寫的欄位（`StationName`、`CountyName`、`Weather`、`GustInfo`、`DailyExtreme`…） | 忽略，不報錯，也不會出現在讀出來的結果（`model_dump()`）裡 |
-| 少了 class 有寫的欄位（例如某站沒有 `AirPressure`） | 報錯 `missing`，而且整份失敗，不是只跳過那一站 |
-
-#### 3. 最小例子（菜單）
-
-```python
-class Dish(BaseModel):
-    name: str
-
-TypeAdapter(List[Dish]).validate_python([{"name": "湯", "price": 60, "spicy": False}, {"name": "飯", "price": 20}])
-```
-
-```text
-多出 price、spicy        → [Dish(name='湯'), Dish(name='飯')]，結果裡只有 name
-第二道少了 name          → missing (1, 'name')：第 1 號那道少了 name，整串失敗
-改成 extra='forbid'      → extra_forbidden (0, 'price')：多一個欄位就報錯
-```
-
-#### 4. 為什麼不改成 `extra='forbid'`
-
-官方哪天多加一個我們用不到的欄位，整份就會失敗。我們只在乎用到的欄位在不在、對不對。
-
-#### 5. 真實資料
-
-11/26 18:38 發布的那份（測試庫 `weather` 表 `id` 1）每站都有一堆 class 沒寫的欄位，876 站仍然全部通過。
-
-核對依據：2026-11-26 實跑。Pydantic 2.13.5、Python 3.9.6（Youbike/.venv）；菜單例子在 .venv 單次執行；行號是當天 19:11 的存檔。
-
-### 2026-11-26：`id`、`raw_id` 和「站號＋觀測時間」：誰回答哪一列、誰回答來自哪一份；一對多
-
-**一句話：** 觀測表裡，「站號＋觀測時間」回答「這是哪一列」，`raw_id` 回答「這列來自哪一份 raw」。原本的流水號 `id` 跟「站號＋觀測時間」重複，拿掉；`raw_id` 和 `id` 不重複，留著。`weather` 一列對觀測表很多列，是一對多。
-
-問題（Andrew 11/26）：`id` 和 `raw_id` 是不是重複了？可以把 `raw_id` 改名 `id`、原本的 `id` 拿掉嗎？所以每一個 weather 的 id 等於一個 `raw_id`？你說一對多，但例子看起來是一對一。
-
-#### 1. 三個東西各回答什麼
-
-| 欄位 | 回答什麼 | 一份 raw 有幾個值 |
-|---|---|---|
-| 原本的流水號 `id` | 這一列是哪一列 | 876 個，每列不同 |
-| 站號＋觀測時間 | 這一列是哪一列 | 876 種，每列不同 |
-| `raw_id` | 這一列來自哪一份 raw | 1 個，876 列都一樣 |
-
-前兩個回答同一件事，所以拿掉流水號 `id`，主鍵改成 `PRIMARY KEY(station_id, observe_time)`。`raw_id` 回答的是另一件事，拿掉就查不到一列是從哪一次抓來的。
-
-#### 2. 一對多：直接看兩張表有幾列
-
-在測試庫存兩份 raw（19 點、20 點各一份），兩張表裡面是這樣：
-
-```text
-weather（2 列）
-id | 抓的時間
-1  | 19:05
-2  | 20:05
-
-weather_observation（1,752 列）
-raw_id | station_id | 觀測時間
-1      | C0TB40     | 19:00
-1      | C0SD20     | 19:00
-…        （raw_id = 1 一共 876 列）
-2      | C0TB40     | 20:00
-…        （raw_id = 2 一共 876 列）
-```
-
-`weather` 裡 `id = 1` 只有 1 列；觀測表裡 `raw_id = 1` 有 876 列。左邊一列對右邊 876 列，所以是一對多。`raw_id` 存的就是 `weather.id` 的號碼，只是換個名字，看得出它是指回 raw。
-
-**YouBike 一樣：** `raw_bytes` 一個 `batch_id` 是 1 列，`response` 裡同一個 `batch_id` 有 1,826 列。`raw_id` 就是氣象版的 `batch_id`。
-
-#### 3. 為什麼不把 `raw_id` 改名成 `id`
-
-資料庫不會擋，但名字會騙人：看到 `id` 會以為一列一個號碼，實際上 876 列共用同一個值。查詢寫成 `weather.id = weather_observation.id`，看起來像一對一，其實是一份 raw 對 876 列。Andrew 11/26 照建議：拿掉流水號 `id`，`raw_id` 名字留著。
-
-#### 4. 例外
-
-第 4 步「官方發布時間較新的才蓋過去」時，被更新的那列，`raw_id` 會換成較新那份的號碼。所以一份 raw 之後不一定還對到 876 列。
-
-核對依據：2026-11-26 實跑。測試庫一個用完就收回的 schema，用 `sql/practice/weather.sql`（當天 19:3x 版）建表，把 11/24 的真實回應存兩份、各寫進 876 列查回；Python 3.9.6、psycopg（Youbike/.venv）。
-
-### 2026-11-26：`ON CONFLICT` ＋ `excluded`：撞到已經有的列時怎麼辦
-
-**一句話：** `ON CONFLICT (鍵)` 決定「要寫的這一列，鍵跟表裡已經有的撞到時怎麼辦」；`excluded` 是「這次想寫、被擋下來的那一列」。`DO NOTHING` 跳過；`DO UPDATE SET 欄 = excluded.欄` 用新的蓋過去；後面再加 `WHERE`，決定什麼情況才蓋。
-
-問題（Andrew 11/26）：第 4 步「載入」的第 2、3 件看不懂，接著要把 `on conflict`＋`excluded` 的用法寫進筆記。
-
-#### 1. 為什麼氣象需要它
-
-同一個整點的觀測，官方大約每 10 分鐘重發一次（例如 19:08、19:18 兩份都是 19:00 的觀測）。所以同一站、同一個觀測時間，會一直被載入很多次。YouBike 的載入（`youbike.py` 第 38–50 行）是先 `SELECT` 查出已經有的列，在 Python 裡比對：一樣就跳過、不一樣就報錯。氣象改成一句 `INSERT` 就處理完。
-
-#### 2. 每一段的意思
-
-| 寫法 | 意思 |
-|---|---|
-| `INSERT INTO 表 (...) VALUES (...)` | 照常寫一列 |
-| `ON CONFLICT (站號, 觀測時間)` | 如果這兩欄跟表裡某一列一樣（撞到主鍵或 UNIQUE） |
-| `DO NOTHING` | 這一列就不寫，也不報錯 |
-| `DO UPDATE SET 氣溫 = excluded.氣溫, ...` | 把表裡那一列，改成這次想寫的值 |
-| `excluded.欄位` | 這次想寫、被擋下來的那一列的值 |
-| `表名.欄位`（例如 `weather_observation.publish_time`） | 表裡原本那一列的值 |
-| `WHERE excluded.publish_time > weather_observation.publish_time` | 只有這次的比較新才蓋；條件不成立就跟 `DO NOTHING` 一樣 |
-
-`ON CONFLICT` 括號裡的欄位，一定要剛好是主鍵或某個 UNIQUE。對不上會直接報錯。
-
-#### 3. 最小例子（書價，實跑）
-
-```sql
-create temp table book_price(isbn text, day date, price numeric, primary key (isbn, day));
-
-insert into book_price values ('A', '2026-01-02', 100)
-on conflict (isbn, day) do nothing;
-
-insert into book_price values ('A', '2026-01-02', 120)
-on conflict (isbn, day) do update set price = excluded.price
-where book_price.price is distinct from excluded.price;
-```
-
-```text
-第一次寫                    → rowcount 1，表裡 100
-同樣再寫一次（do nothing）   → rowcount 0，表裡 100
-價格變 120（do nothing）     → rowcount 0，表裡還是 100
-價格變 120（do update）      → rowcount 1，表裡變 120
-價格沒變（do update＋where） → rowcount 0，沒有動
-```
-
-**只讓比較新的蓋過去**（一個 isbn 一列，多一欄公告時間）：
-
-```sql
-insert into book_price values ('A', 120, '2026-01-02 11:00+08')
-on conflict (isbn) do update set price = excluded.price, announced_at = excluded.announced_at
-where excluded.announced_at > book_price.announced_at;
-```
-
-```text
-10:00 公告 100       → rowcount 1，表裡 100
-11:00 公告 120       → rowcount 1，表裡 120
-重播 10:00 那份       → rowcount 0，表裡還是 120
-同一份 11:00 再來     → rowcount 0，表裡還是 120
-不寫 where、重播 10:00 → 表裡變回 100（舊的蓋掉新的）
-```
-
-#### 4. 兩個坑
-
-```text
-ON CONFLICT 的欄位沒有 UNIQUE／主鍵
-→ there is no unique or exclusion constraint matching the ON CONFLICT specification
-
-更新時沒寫 loaded_at → 價格變了，loaded_at 沒變
-（default now() 只在新增時跑，DO UPDATE 要自己寫 loaded_at = now()）
-```
-
-#### 5. 對到氣象
-
-以 C0TB40 19:00 那列為例（19:18 的 21.1 是假設的值）：
-
-| 載入哪一份 | 表裡已經有這一列嗎 | 結果 | 表裡變成 |
-|---|---|---|---|
-| 19:08 發布 | 沒有 | 新增 | 21.3（19:08） |
-| 19:18 發布 | 有，19:18 比 19:08 新 | `DO UPDATE` 蓋過去 | 21.1（19:18） |
-| 19:08 那份再載一次 | 有，19:08 沒比 19:18 新 | `WHERE` 不成立，不動 | 21.1（19:18） |
-
-氣象這句的 `ON CONFLICT` 用 `(station_id, observe_time)`，也就是 `weather_observation` 的主鍵。蓋過去時，數值、代碼、`publish_time`、`raw_id` 都換成新的，`ingested_at` 要自己寫 `now()`。
-
-核對依據：書價例子 2026-11-24、11-26 在測試庫臨時表實跑（PostgreSQL 16.13、psycopg、Youbike/.venv）；21.3 是 11/26 19:08 那份真實回應裡 C0TB40 的氣溫，21.1 是為了說明假設的值。
-
-### 2026-11-27：fixture 的 scope：預設（每個測試一次）和 `scope="module"`（整個檔一次）
-
-**一句話：** 沒寫 `scope` 的 fixture 是 function：每個測試都重新做一次、測完就收。`scope="module"` 是整個測試檔只做一次，所有測試共用同一份，整個檔跑完才收。
-
-問題（Andrew 11/27）：`scope=module` 和一般的 fixture 差在哪？
-
-#### 1. 在你的檔案的哪裡
-
-- `tests/unit/test_weather_load.py` 第 12–14 行 `weather_body`：`scope="module"`，整個檔只呼叫一次 `extract_weather()`，四個測試共用抓回來的 bytes。
-- `tests/conftest.py` 第 14 行 `test_conn`：沒寫 scope，就是 function。每個測試拿到自己的連線，測完 `rollback`，前一個測試寫的東西不會留給下一個。
-
-#### 2. 差在哪
-
-| | 預設（function） | `scope="module"` |
-|---|---|---|
-| 做幾次 | 每個測試一次 | 整個檔一次 |
-| `yield` 後面（收尾）什麼時候跑 | 每個測試結束就跑 | 整個檔的測試都跑完才跑 |
-| 幾個測試拿到的是不是同一個東西 | 不是，每個測試各一份 | 是，大家共用同一份 |
-| 適合放 | 會被改的、要每次乾淨的（連線、交易） | 做一次很花時間、又不會被改的（下載回來的資料） |
-
-#### 3. 最小例子（咖啡店，實跑）
-
-```python
-@pytest.fixture                      # 沒寫 scope：預設 function
-def cup():
-    log.append("開一個杯子")
-    yield "杯子"
-    log.append("收杯子")
-
-@pytest.fixture(scope="module")      # 整個檔一次
-def coffee_beans():
-    log.append("磨一次豆子")
-    yield "豆子"
-    log.append("倒掉豆子")
-
-def test_a(cup, coffee_beans): ...
-def test_b(cup, coffee_beans): ...
-def test_c(cup, coffee_beans): ...
-```
-
-```text
-磨一次豆子 → 開一個杯子 → test_a → 收杯子 → 開一個杯子 → test_b → 收杯子
-→ 開一個杯子 → test_c → 收杯子 → 倒掉豆子
-```
-
-豆子只磨一次，最後才倒；杯子三個測試各開一次、各收一次。
-
-#### 4. 兩個坑
-
-**共用的東西如果會被改，前面的測試會影響後面的。**
-
-```text
-module fixture 回傳 list ["拿鐵"]，test_1 append("美式")
-→ test_2 看到 ['拿鐵', '美式']（被 test_1 改過了）
-module fixture 回傳 bytes，每個測試自己 json.loads 一份再改
-→ test_2 看到 ['拿鐵']（沒被影響）
-```
-
-所以 `weather_body` 回傳 bytes，每個測試自己 `json.loads(weather_body)` 拿一份 dict 來改，測試 3、4 改副本也不會影響別的測試。
-
-**module 的 fixture 不能用 function 的 fixture。**
-
-```text
-ScopeMismatch: You tried to access the function scoped fixture conn with a module scoped request object.
-```
-
-整個檔只做一次的東西，不能依賴「每個測試都會換掉」的東西。所以 `weather_body` 只負責下載，不碰 `test_conn`；存 raw、載入都寫在測試裡，用各自的 `test_conn`。
-
-#### 5. 為什麼氣象測試這樣分
-
-| fixture | scope | 為什麼 |
-|---|---|---|
-| `weather_body` | module | 下載一次約 1.36 MB；四個測試要的都是同一份，抓四次只是變慢，官方也多被打三次 |
-| `test_conn` | function | 每個測試要有自己的交易，測完收回；共用的話，測試 2 存的列會留給測試 3，結果互相干擾 |
-
-核對依據：2026-11-27 實跑。pytest（Youbike/.venv，Python 3.9.6），咖啡店三個例子在 scratchpad 單次執行；行號是當天 12:16 的 `test_weather_load.py` 與 11/10 的 `conftest.py`。
-
-### 2026-12-03：watermark 已經是最新時，incremental 這次幾乎沒輸出，表也不會被清掉
-
-問題：B（`dbt/models/marts/mart_station_hourly_youbike_merge.sql`）第 29–33 行是：
-
-```sql
-select *
-from merge
-{% if is_incremental() %}
-where last_ingested_at >= (select max(last_ingested_at) from {{this}})
-{% endif %}
-```
-
-如果上次的 watermark 已經是最晚的（這次沒有新資料），這個 model 不就沒輸出了？
-
-（12/03 23:15 起 B 改成比版本，12/04 也拿掉了 `last_ingested_at`，B 已經不用這種寫法，見 12/04 那則。這則講的道理仍適用 `mart_station_hourly.sql` 第 9–11 行。）
-
-**一句話：** 會幾乎沒輸出，但這是正常的，表不會被清掉。沒有新資料，本來就沒東西要更新。
-
-#### 1. 輸出是「這一批」，不是整張表
-
-incremental 跑的時候，SELECT 出來的不是整張表，而是「這次要更新的那一批」（11/17 那則：先放進暫存表）。dbt 拿這一批對表做第 5 行的 delete+insert：
-
-1. 表裡跟這批同 station_id＋slot_hour（第 4 行）的列先刪掉。
-2. 再把這批插進去。
-
-這批是空的，就是什麼都不刪、什麼都不插，表裡原本的列全部留著。
-
-#### 2. 第 32 行是 `>=`，不會真的變空
-
-剛好等於 watermark 的那幾列（上次最後進來的那批）會再輸出一次，被刪掉後插回一模一樣的內容，表不變。11/17 那則的 inc_filtered、inc_keyed 用的是 `>`，所以 run 3（沒有新資料）是 `INSERT 0 0`。
-
-#### 3. 最小例子（實跑）
-
-情境：上次跑完表裡有 3 列，最大的 last_ingested_at 是 10:10；這次上游沒有新資料。
-
-```sql
-with this_table(station_id, slot_hour, temperature, last_ingested_at) as (   -- 上次跑完、表裡已經有的（像 {{this}}）
-    values ('S1', timestamptz '2026-11-30 08:00+08', 20.0, timestamptz '2026-11-30 09:10+08'),
-           ('S1', timestamptz '2026-11-30 09:00+08', 21.0, timestamptz '2026-11-30 10:10+08'),
-           ('S2', timestamptz '2026-11-30 09:00+08', 22.0, timestamptz '2026-11-30 10:10+08')
-),
-merge as (          -- 像 B 第 19–28 行：這次上游算出來的。沒有新資料，所以跟上次一模一樣
-    select * from this_table
-),
-batch as (          -- 像 B 第 29–33 行：這次 model 的輸出
-    select * from merge
-    where last_ingested_at >= (select max(last_ingested_at) from this_table)
-),
-after_run as (      -- 像 B 第 4、5 行的 delete+insert：表裡跟 batch 同 station_id＋slot_hour 的先刪掉，再插入 batch
-    select * from this_table t
-    where not exists (select 1 from batch b where b.station_id = t.station_id and b.slot_hour = t.slot_hour)
-    union all
-    select * from batch
-)
-select which, station_id, to_char(slot_hour, 'HH24:MI') as slot_hour, temperature,
-       to_char(last_ingested_at, 'HH24:MI') as last_ingested_at
-from (select '1 batch' as which, * from batch
-      union all
-      select '2 after_run' as which, * from after_run) x
-order by which, station_id, slot_hour;
-```
-
-輸出：
-
-| 哪一份 | station_id | slot_hour | temperature | last_ingested_at |
-|---|---|---|---|---|
-| 這次的輸出（batch） | S1 | 09:00 | 21.0 | 10:10 |
-| 這次的輸出（batch） | S2 | 09:00 | 22.0 | 10:10 |
-| 跑完後的表 | S1 | 08:00 | 20.0 | 09:10 |
-| 跑完後的表 | S1 | 09:00 | 21.0 | 10:10 |
-| 跑完後的表 | S2 | 09:00 | 22.0 | 10:10 |
-
-- 這次的輸出只有剛好等於 10:10 的兩列。
-- 跑完後的表還是那 3 列。S1 08:00 不在這次的輸出裡，所以沒被刪。
-- 同一次也把 `>=` 換成 `>` 跑了：這次的輸出是 0 列，跑完後的表一樣 3 列。
-
-#### 4. 真的會出問題的「沒輸出」：空表
-
-表存在、但是空的，例如檢查時用 `dbt run --empty` 先建的空表：
-
-- max(last_ingested_at) 是 NULL，`>= NULL` 永遠不成立。每次都 0 列，表會一直是空的。
-- 所以第一次真的建置要加 `--full-refresh`：`is_incremental()` 變成 false，第 31–33 行整段不加，整張表從頭算。
-
-核對依據：2026-12-03 在測試庫用唯讀連線實跑上面的 SQL（只用 VALUES，不讀寫任何表），dbt 沒有跑；delete+insert 是用「先刪同 key、再插入」的 SELECT 模擬的，dbt 真正送的 SQL 見 11/17 那則。空表那點沒有實跑，依據是 NULL 比較的規則與 12/02 模式 A 檢查的紀錄。行號是 B 12/02 19:49 的存檔。本筆記不增加驗收完成數。
-
 ### 2026-12-04：載入時間怎麼設計：YouBike、天氣、B（ingested_at、last_ingested_at、兩個版本欄）
 
 **一句話：** 每一列資料都記著「它什麼時候被寫進資料庫」（`ingested_at`，載入時間）。下游的 incremental 模型靠它找「哪些格子要重算」：YouBike 的 mart 用「比最大值」，只重算載入時間 ≥ 上次最大值的格子；B 有 YouBike、天氣兩個來源，改成「比版本」，兩個來源的載入時間各存一欄，跟 B 上次記的一模一樣就不重算，有一個不同（或 B 還沒有這格）就重算。
@@ -4729,7 +5272,7 @@ slot_hour | last_ingested_at | recomputed
 - 10:00 那格本來只有 10:00 那輪；10:30 那輪進來後，最晚的載入時間變成 10:30:05，所以重算。重算時是 10:00、10:30 兩輪一起算整個小時（平均、最大、最小都要兩輪一起算）。
 - 跑完後 mart 裡最大值變成 10:30:05，下一輪從這裡開始比。
 - 為什麼 YouBike 用「比最大值」不會漏：只有一個 DAG 在寫，而且一次只跑一輪（`dags/youbike_realtime.py` 第 29 行 `max_active_runs=1`），每輪先載入、commit，再建 mart（第 52 行 `fetch >> build`）。下一輪的交易一定在上一輪建完之後才開始，所以新的一批載入時間一定比 mart 裡的最大值晚。
-- `>=` 會讓剛好等於最大值的那批再算一次，表不會變；空表時最大值是 NULL，一列都不會進，第一次要 `--full-refresh`（都見上面 12/03 那則）。
+- `>=` 會讓剛好等於最大值的那批再算一次，表不會變；空表時最大值是 NULL，一列都不會進，第一次要 `--full-refresh`（都見 11/17「incremental 怎麼運作」那則的 12/03 補）。
 
 #### 5. 天氣這段：「天氣版本」什麼時候會變
 
@@ -4830,6 +5373,8 @@ order by m.case_no;
 
 只有方法 4 剛好挑出 b、c、d。C 的 test（二）`new_or_changed_versions_reprocessed`（第 55 行起）用的也是這幾種情況。
 
+**正式庫上線第一輪（12/04 13:20）：** B 寫入 3,652 列：12:00 那小時改用 13:00 的觀測（天氣版本變了），重算 1,826 列；13:00 新增 1,826 列。天氣版本是 13:20 以後的列剛好這 3,652 列，其他小時沒被重寫。17:23 那輪也是 3,652 列，之後 B 47,476 列和獨立查詢兩邊差集 0。
+
 #### 8. 代價與限制
 
 - **每輪都整個重算：** B 第 7–18 行的 CTE 沒有時間條件，每輪先把整個 join 算一遍，再對 B 整張表做一次 anti-join（`not exists`）。資料越多越慢，要少讀得等 D54 的索引。
@@ -4851,98 +5396,6 @@ order by m.case_no;
 - 改過的經過與限制：來自 `docs/platform_spec.md` 12/02–12/04 的紀錄。
 - 行號：B 是 12/04 11:49 的存檔，C 是 12/04 11:12 的存檔，其他檔照 12/04 當時的版本。本筆記不增加驗收完成數。
 
-### 2026-12-04：view、table、incremental 怎麼選；view 會被上游的重建連帶刪掉；專案裡的 view 要不要改 table
-
-問題（Andrew 12/04）：「3,4為什麼要改成table?」「那什麼情況適合用view?」「incremental是一種資料類型？所以類似table可以隨時查到？」「為什麼hourly這種資料用view?我以為他更像是table(就是我要知道特定時間段時可以回來查）」「你掃我的code base判斷一下是不是有某些view可以改成table，然後view/table/incremental的差異，幫我寫入筆記」
-
-結論：**view、table、incremental 都是 dbt 的「建法」（materialization），不是資料類型。** view 只存一段 SELECT，被查的時候才算；table 和 incremental 在資料庫裡都是真的表，差在 dbt 每次怎麼更新：table 整張重建，incremental 只換新的或變了的列。view 和 table 的基本差別見 2026-11-12 那則（有實測），incremental 怎麼找新資料見 2026-11-17 那則；這則補三種一起比、view 會被連帶刪掉、怎麼選，以及專案裡的 view 要不要改。
-
-#### 1. 三種一起比
-
-| | view | table | incremental |
-|---|---|---|---|
-| 資料庫裡是什麼 | VIEW，只存 SELECT 的文字 | 真的表（BASE TABLE） | 真的表（BASE TABLE） |
-| 可以隨時回來查某一段時間嗎 | 可以，查的當下從來源重算（來源表的歷史要還在） | 可以，讀存好的列 | 可以，讀存好的列 |
-| dbt 每次怎麼建 | 建新的 view，舊的改名移開，新的改成正式名字，最後 `drop … cascade` 舊的 | 整段 SELECT 跑完存成新表，再換掉舊表 | 第一次跟 table 一樣；之後只跑 `{% if is_incremental() %}` 那段選出的列，換進原本的表（B 用 delete+insert） |
-| 資料多新 | 永遠最新 | 停在上次 build | 停在上次 build，每次只補新的或變了的 |
-| 上游的 view 被重建時 | 會被 cascade 一起刪掉 | 不受影響 | 不受影響 |
-| SQL 的欄位改了 | 下次 build 就照新的 | 下次 build 就照新的 | 表結構不會自己改，要 `--full-refresh` |
-| 誰付計算成本 | 每個查它的人 | 每次 build 全部重算 | 每次 build 只算新的（前提是過濾條件真的讓它少讀） |
-| 佔空間 | 幾乎不佔 | 每一列都存 | 每一列都存 |
-
-正式庫 12/04 查 `information_schema.tables`：`mart_station_hourly`、B（`mart_station_hourly_youbike_merge`）是 `BASE TABLE`；`stg_youbike_snapshot`、`stg_weather_observation`、`int_station_hourly_availability`、`int_weather_station_hourly` 是 `VIEW`。12/04 中午也用唯讀連線查了 `int_weather_station_hourly`（view）12/04 08:00–11:00 這段，三個小時各 876 站，view 一樣可以回來查任何一段時間。
-
-#### 2. view 會被上游的重建連帶刪掉（實測）
-
-dbt 重建 view 的步驟在 dbt-core 的 `materializations/models/view.sql`：先建 `__dbt_tmp`，第 52 行把舊的改名成 `__dbt_backup`，第 55 行把新的改成正式名字，第 66 行刪掉 backup；刪的語法在 `relations/view/drop.sql` 第 13 行：`drop view if exists … cascade`。PostgreSQL 的 view 認的是「建它的時候用的那個物件」，舊的被 cascade 刪掉時，建在它上面的 view 跟著被刪；用它建出來的 table 已經把結果存成資料，不受影響。
-
-測試庫的暫存 schema 實跑（`stg` 像 `stg_youbike_snapshot`；`child_view`、`child_table` 像改之前、改之後的 nearest、mapping）：
-
-```text
-## before: child_table=TABLE, child_view=VIEW, src=TABLE, stg=VIEW
-## rebuild stg the way dbt does it
-   create view stg__dbt_tmp as select id, v from src
-   alter view stg rename to stg__dbt_backup
-   alter view stg__dbt_tmp rename to stg
-   drop view if exists stg__dbt_backup cascade
-   NOTICE: drop cascades to view notes_cascade_demo.child_view
-## after:  child_table=TABLE, src=TABLE, stg=VIEW
-## select from child_table: [(1, 20), (2, 40)]
-## select from child_view: UndefinedTable - relation "notes_cascade_demo.child_view" does not exist
-```
-
-- 重建 `stg` 之後，`child_view` 不見了，查它報 `relation … does not exist`；`child_table` 還在，資料也在。
-- 同一次 dbt 執行裡，上游重建完會接著重建下游的 view，所以平常看不出來；**上游和下游不在同一次執行裡建**時，下游的 view 就會消失，直到下次它自己被建。
-- **放回 YouBike：** `int_station_weather_nearest`、`int_station_weather_mapping` 原本是 view，建在 `stg_youbike_snapshot` 上。`stg_youbike_snapshot` 每 :00、:30 由 YouBike 那輪重建，nearest、mapping 卻在 :20 由氣象 DAG 讀。12/04 11:30 那輪跑完，11:47 查正式庫這兩個已經不存在。所以照 2026-12-03 約 20:13 的決定，12/04 改成 table。
-
-#### 3. incremental 改欄位要 full refresh
-
-- dbt-core `materializations/models/incremental/incremental.sql` 第 15 行：`on_schema_change` 沒設時是 `ignore`；第 55–57 行：這時插入用的是**正式庫那張表現在的欄位**。
-- SQL 少一欄（12/04 B 拿掉 `last_ingested_at`）：表還有那欄、SQL 沒有，下一次增量插入就失敗。SQL 多一欄：表沒有那欄，新欄位被默默丟掉，不會報錯。
-- 改了 incremental 的欄位或算法，要 `dbt run --select 模型 --full-refresh` 重建一次。用 `run` 不用 `build`：`build` 會先跑 unit test，用到 `this` 的 test 從資料庫現在那張表讀欄位，表還是舊欄位時會報 `Invalid column name`。
-
-#### 4. 怎麼選
-
-適合 view：
-1. 讀它的模型跟它在同一次 dbt 執行裡建：上游重建、把它刪掉的那一刻，同一次執行會馬上把它建回來。
-2. 只會被讀一兩次，或計算很簡單（只是選欄位、改名、轉型）。
-3. 要永遠最新，又不想另外排程更新它。
-4. 不想佔空間。
-
-改 table：計算重又會被反覆讀（例如之後給 Metabase 查）；上游跟它不在同一次執行裡建；要一份固定的結果、不跟著來源變。
-
-改 incremental：資料大、每次只想處理新的或變了的列（`mart_station_hourly`、B）。
-
-業界常見：staging 用 view，mart 用 table 或 incremental。
-
-#### 5. 專案裡的 view 要不要改 table（12/04 掃 `dbt/models`）
-
-| 模型 | 誰讀它、在哪一輪 | 判斷 |
-|---|---|---|
-| `stg_youbike_snapshot` | `int_station_hourly_availability`（:00/:30 同一輪）；nearest、mapping（:20） | 不改。只選欄位；改成 table 等於每半小時把 `response`（12/03 約 537 萬列、1.7 GB）整張複製一份到 WD_BLACK。nearest、mapping 已經是 table，它被重建也刪不到它們 |
-| `stg_weather_observation` | nearest、`int_weather_station_hourly`（:20 同一輪） | 不改。只選欄位，資料小 |
-| `int_station_hourly_availability` | `mart_station_hourly`（:00/:30 同一輪） | 不改成 table：下面的效能問題，改 table 解決不了 |
-| `int_weather_station_hourly` | B（:20 同一輪） | 現在不改：天氣資料小。它每次被讀都把全部觀測重排一次，累積幾個月後會變重，到時改 incremental |
-
-**順帶發現的效能問題（改 table 解決不了）：** `mart_station_hourly` 的增量條件 `last_ingested_at >= (select max(last_ingested_at) from {{this}})` 套在小時統計**分組之後**（`last_ingested_at` 是 `max(ingested_at)`）。測試庫 `EXPLAIN`：
-
-```text
-HashAggregate  (cost=3574.97..3738.82 rows=2185 width=57)
-  Group Key: response.station_id, date_trunc('hour'::text, response.slot_time, 'UTC'::text)
-  Filter: (max(response.ingested_at) >= (now() - '01:00:00'::interval))
-  ->  Seq Scan on response  (cost=0.00..2100.28 rows=65542 width=33)
-```
-
-`Filter` 在 `HashAggregate` 裡，`Seq Scan on response` 沒有任何條件：每次都先把 `response` 整張讀完分組，最後才丟掉舊的小時。所以 :00、:30 那輪每次都掃整張 `response`；把 int 改成 table 一樣要整張算。要省得在分組**之前**先過濾（只算有新資料的那幾個小時），跟 D54 的索引一起處理。
-
-#### 6. 面試怎麼問
-
-- 「dbt 的 materialization 怎麼選？」→ 看被讀幾次、計算成本、要多新、上游是不是同一次建；staging 用 view，mart 用 table 或 incremental。
-- 「incremental 模型加了一個欄位，跑完表裡卻沒有，為什麼？」→ `on_schema_change` 預設 `ignore`；要 `--full-refresh`，或設 `append_new_columns`、`sync_all_columns`。
-- 「下游的 view 為什麼突然不見？」→ 上游被重建時用 `drop … cascade` 刪舊的，建在舊物件上的 view 一起被刪；讓它們在同一次執行裡建，或改成 table。
-
-核對依據：2026-12-04 實查。dbt-core 1.12.6 安裝檔（`Youbike/.venv-dbt`）的 `view.sql`、`view/drop.sql`、`incremental.sql`；第 2 小節在測試庫的暫存 schema `notes_cascade_demo` 實跑，跑完已刪除；正式庫的物件類型、11:47 nearest 與 mapping 不存在、`int_weather_station_hourly` 那段查詢，都用唯讀連線；`EXPLAIN` 在測試庫跑（`dbt.int_station_hourly_availability`，資料比正式庫少，計畫的形狀一樣）。
-
 ### 2026-12-04：yml 的 `description`：替 model 和欄位寫白話說明（B 的 yml）
 
 起因：D27 驗收要「不把 nearest 當精確站點天氣」，所以 B 的 yml（`dbt/models/marts/mart_station_hourly_youbike_merge.yml`）要寫說明。Andrew 12/04 請助理整份代寫，看完說「太饒口，你descrption用白話文一點寫」，17:33 換成現在的白話版；同時要求把這個用法補進筆記。
@@ -4957,7 +5410,7 @@ HashAggregate  (cost=3574.97..3738.82 rows=2185 width=57)
 - 它**不會改變 SQL 跑出來的結果，也不檢查任何東西**。檢查是 contract、data test、unit test 的工作（見本節 11/12「dbt 的 yml 怎麼對上 SQL、檢查在哪一層發生」那則）。
 - 想讓資料庫裡也看得到，可以設 `persist_docs`，把說明寫成資料庫的註解（這個專案還沒用）。
 
-#### 2. B 現在的寫法（第 1–14 行）
+#### 2. B 現在的寫法（第 1–8 行）
 
 ```yaml
 models:
@@ -4965,19 +5418,13 @@ models:
     description: "每個 YouBike 站、每小時一筆，加上附近的天氣。天氣是 20 公里內最近的氣象站量的，不是站點本身的天氣。沒配到氣象站、或那小時沒有天氣，就不會有這筆。"
     columns:
       - name: weather_station_id
-        description: "用的是哪個氣象站：離站點最近、20 公里內的那一站。站點搬家後，可能換成別的站。"
+        description: "用的是哪個氣象站：離站點最近、20 公里內的那一站。"
       - name: observe_time
-        description: "天氣是幾點量的。8 點那筆用 9 點的觀測，也就是那小時結束時量的。最新那一小時（例如 9 點）還沒有 10 點的觀測，先用 9 點的，抓到 10 點的後再更新。"
-      - name: rainfall_daily_cumulative
-        description: "當天到這個時間為止累積的雨量，不是這一小時下的雨，不能每小時相加。官方 0 點那筆其實是前一天的總雨量，所以會出現在前一天 23 點那筆。沒有數字時看 rainfall_code。"
-      - name: youbike_last_ingested_at
-        description: "這一小時的 YouBike 資料最後一次存進資料庫的時間，不是 YouBike 站更新的時間。這個時間變了，下次更新會重算這筆。"
-      - name: weather_ingested_at
-        description: "這筆天氣存進資料庫的時間，不是觀測時間；官方重發同一筆觀測時也會變。這個時間變了，下次更新會重算這筆。"
+        description: "這筆天氣是幾點量的。例：8 點這筆（8 點到 9 點）用 9 點量的天氣；9 點的資料還沒進來前，先暫時用 8 點的，進來後就換成 9 點的。"
 ```
 
 - 第 3 行：整張表的說明。
-- 第 5–14 行：五個欄位的說明，順序照 B 的 SELECT（`observe_time` 接在 `weather_station_id` 後面）。
+- 第 5–8 行：兩個欄位的說明。12/04 17:39 Andrew 自己刪掉 `rainfall_daily_cumulative`、`youbike_last_ingested_at`、`weather_ingested_at` 三欄的說明，`weather_station_id` 只留第一句；同一分鐘助理照 Andrew「observe_time 寫得更白話一點，還是不太好懂」，把 `observe_time` 改成用 8 點、9 點舉例。
 
 #### 3. 哪些欄位要寫
 
@@ -4990,11 +5437,11 @@ models:
 | `rainfall_daily_cumulative` | 這一小時的雨量，可以加總 | 當天累積到那個時間的雨量；`weather_observation` 裡有一站 22:00、23:00、00:00 都是 1.5，01:00 歸 0，00:00 那筆是前一天的總量。 |
 | `youbike_last_ingested_at`、`weather_ingested_at` | 觀測時間或資料時間 | 增量用的版本（存進資料庫的時間），不是業務時間。 |
 
-沒寫的：`station_id`、`slot_hour`、六個車數欄原樣來自 `mart_station_hourly`；`temperature`、`humidity`、`wind_speed`、`pressure`、`rainfall_code` 原樣來自 `weather_observation`。業界的 dbt 文件也一樣：在意思被改變或容易誤解的那一層寫，沿用的欄位寫在上游一次就好。
+沒寫的：`station_id`、`slot_hour`、六個車數欄原樣來自 `mart_station_hourly`；`temperature`、`humidity`、`wind_speed`、`pressure`、`rainfall_code` 原樣來自 `weather_observation`。業界的 dbt 文件也一樣：在意思被改變或容易誤解的那一層寫，沿用的欄位寫在上游一次就好。（表中後兩列的說明，12/04 17:39 Andrew 已從 B 的 yml 拿掉，見第 2 小節。）
 
 #### 4. 寫的時候要注意
 
-- **白話加例子：** 「8 點那筆用 9 點的觀測」比「第 H 小時用 H+1:00 的觀測」好懂（12/04 Andrew：「太饒口」）。
+- **白話加例子：** 「8 點這筆（8 點到 9 點）用 9 點量的天氣」比「第 H 小時用 H+1:00 的觀測」好懂（12/04 Andrew：「太饒口」「還是不太好懂」）。
 - **字串用雙引號包起來**，裡面有冒號（例如 9:00）也沒關係；太長想分行可以用 `>`，幾行會接成一段（見下面範例）。
 - **`name` 要跟真的欄位名一樣：** 沒有 contract 時，寫錯名字 dbt 不會報錯，也不會警告，說明就掛在一個不存在的欄位上。12/04 在副本實跑：yml 多列一個 SQL 沒有的 `not_in_the_sql`，`dbt parse` 照樣成功，manifest 裡多出這個欄位。
 - **要 dbt 檢查欄位名稱和型別，要加 contract**（像 `mart_station_hourly.yml` 第 4–7 行）；B 這次不加，12/04 決定等 D56 Metabase 指標字典再定。
@@ -5310,7 +5757,7 @@ B       | 120      | 08:00    ← 往回 120 會拿到 2 小時前的
 
 - 上限是小時結束（第 31 行）：09:00 那格代表 09:00～10:00，10:00 的讀數才包含這一小時發生的事；小時結束之後的觀測不拿。
 - 雨量欄是當天累積（`src/extract/weather_model.py` 第 27 行讀氣象署 O-A0001-001 的 `WeatherElement.Now.Precipitation`），單看一格看不出是不是這一小時下的，要跟前一小時比。要換成每小時雨量只能自己相減，但跨午夜歸零、缺測、沿用前一筆（相減得 0）、記號（數值是 NULL）都會減錯。規格第 1311 行：沒有可驗證的區間降水，就只留當天累積、不假稱小時雨量。
-- 跨午夜：台北 23:00 那格會用隔天 00:00 那筆，它的當天累積算哪一天，要看氣象署 00:00 的定義（還沒核對）。
+- 跨午夜：台北 23:00 那格會用隔天 00:00 那筆。12/04 用正式庫真資料核對：氣象署 00:00 那筆的當天累積還是前一天的總量，01:00 才歸 0，所以 23:00 那格拿到的是當天的總雨量，日期剛好對上（例子見第 7 節 12/04「yml 的 description」那則第 3 小節）。
 - 天氣讀數比單車快照晚（單車 09:00 那格是 09:00、09:30 的快照，配到 10:00 的天氣）：做報表沒問題；如果拿來預測，就等於用了未來的資料，要改成快照時間以前最新的一筆。
 
 相減會出錯的例子（手環「今日步數」也是每天從 0 開始累加，實跑）：
@@ -5484,3 +5931,516 @@ C0A002                         [==================>  start 08:35，end null（�
 - join 之後列數變多怎麼查？先查右表在 join key 上是不是唯一（例如 mapping 同一站有幾列）；一對多就要加條件挑掉多的，最後驗證粒度（一站一小時一列）。
 
 核對依據：第 3、4、5 小節的例子 2026-12-03 在測試庫用 `VALUES` 實跑（唯讀，不讀寫任何表）；第 7 小節的列數是同日測試庫 `dbt.int_station_weather_mapping`、`dbt.mart_station_hourly` 的唯讀查詢；第 6 小節的站數來自 `docs/platform_spec.md` 12/02 決定 ② 的紀錄；B 的行號是 12/02 19:49 的存檔，C 的行號是 12/02 17:17 改寫後的版本。
+
+## 10. SQL：寫入、key 與版本
+
+### 主題重點
+
+- 觀測表的鍵：「站號＋觀測時間」回答「這是哪一列」，`raw_id` 回答「這列來自哪一份 raw」；原本的流水號 `id` 跟「站號＋觀測時間」重複，拿掉。`weather` 一列對觀測表很多列，是一對多（2026-11-26）。
+- `ON CONFLICT (鍵)` 決定「要寫的這一列撞到已經有的列時怎麼辦」，括號裡要剛好是主鍵或某個 UNIQUE；`excluded` 是這次想寫、被擋下來的那一列。`DO NOTHING` 跳過；`DO UPDATE SET … WHERE excluded.publish_time > 表.publish_time` 只讓比較新的蓋過去；`default now()` 只在新增時跑，更新時 `ingested_at` 要自己寫 `now()`（2026-11-26）。
+- 檔案型的來源用內容的 sha256 當版本：（年度, sha256）設 UNIQUE，寫入時 `ON CONFLICT DO NOTHING`，同一份檔再抓不會多存，官方修訂就是新版本。`DO NOTHING` 沒寫進去也會用掉一個序號，id 會跳號，不能用 id 連不連號判斷有沒有漏資料（2026-12-04）。
+- 原始層（raw）存官方原檔、一個 byte 都不改，抓一次一列；標準化層（`calendar_day`、`weather_observation`、`response`）存解析、驗證後的結果，一個東西一列，用 `raw_id` 指回來源。標準化層可以從 raw 重建，反過來不行（見 12/08 那則）。
+- 一批寫入（例：一整份日曆）包在一個交易裡：autocommit 底下不包，每句 `INSERT` 各自存進去，出錯就留下一半；包了就全部存或全部回滾。raw 刻意不跟它包在一起，原檔先存，失敗時才能重跑（見 12/08 交易那則）。
+- `source_version` 用原檔內容的 sha256，不用 `raw_id`：`raw_id` 是這筆在這個資料庫裡的編號，換資料庫、重建就會變；sha256 只跟內容有關，同一份檔到哪裡都一樣，還能跟官方原檔核對。`raw_id` 留著當接回 raw 的鑰匙、判斷誰比較新（見 12/08 source_version 那則）。
+- 標準化表裡的 `raw_id` 回答「來自哪一份檔」，一份檔的每一列都帶同一個值，不能 unique；一天一列的鍵是 `local_date`，`unique` 測試放它。`calendar.id` 在 raw 表是唯一的，抄到 `calendar_day` 就會重複，是一對多（見 12/08 raw_id 那則）。
+- 同一個名字只代表一個意思：`calendar_day` 的「是否放假」叫 `is_day_off`（週末也是 true），不要跟「是不是國定假日」混用；改名時一處一處看它指哪個意思，不能全部取代。後來 `dim_date` 乾脆拿掉 `is_holiday`、`holiday_name`：這個專案的計算只看放不放假（`is_workday`），週末的國定假日跟一般週末的騎乘幾乎一樣（見 12/08 is_day_off 那則第 7 小節）。
+
+### 2026-11-26：`id`、`raw_id` 和「站號＋觀測時間」：誰回答哪一列、誰回答來自哪一份；一對多
+
+**一句話：** 觀測表裡，「站號＋觀測時間」回答「這是哪一列」，`raw_id` 回答「這列來自哪一份 raw」。原本的流水號 `id` 跟「站號＋觀測時間」重複，拿掉；`raw_id` 和 `id` 不重複，留著。`weather` 一列對觀測表很多列，是一對多。
+
+問題（Andrew 11/26）：`id` 和 `raw_id` 是不是重複了？可以把 `raw_id` 改名 `id`、原本的 `id` 拿掉嗎？所以每一個 weather 的 id 等於一個 `raw_id`？你說一對多，但例子看起來是一對一。
+
+#### 1. 三個東西各回答什麼
+
+| 欄位 | 回答什麼 | 一份 raw 有幾個值 |
+|---|---|---|
+| 原本的流水號 `id` | 這一列是哪一列 | 876 個，每列不同 |
+| 站號＋觀測時間 | 這一列是哪一列 | 876 種，每列不同 |
+| `raw_id` | 這一列來自哪一份 raw | 1 個，876 列都一樣 |
+
+前兩個回答同一件事，所以拿掉流水號 `id`，主鍵改成 `PRIMARY KEY(station_id, observe_time)`。`raw_id` 回答的是另一件事，拿掉就查不到一列是從哪一次抓來的。
+
+#### 2. 一對多：直接看兩張表有幾列
+
+在測試庫存兩份 raw（19 點、20 點各一份），兩張表裡面是這樣：
+
+```text
+weather（2 列）
+id | 抓的時間
+1  | 19:05
+2  | 20:05
+
+weather_observation（1,752 列）
+raw_id | station_id | 觀測時間
+1      | C0TB40     | 19:00
+1      | C0SD20     | 19:00
+…        （raw_id = 1 一共 876 列）
+2      | C0TB40     | 20:00
+…        （raw_id = 2 一共 876 列）
+```
+
+`weather` 裡 `id = 1` 只有 1 列；觀測表裡 `raw_id = 1` 有 876 列。左邊一列對右邊 876 列，所以是一對多。`raw_id` 存的就是 `weather.id` 的號碼，只是換個名字，看得出它是指回 raw。
+
+**YouBike 一樣：** `raw_bytes` 一個 `batch_id` 是 1 列，`response` 裡同一個 `batch_id` 有 1,826 列。`raw_id` 就是氣象版的 `batch_id`。
+
+#### 3. 為什麼不把 `raw_id` 改名成 `id`
+
+資料庫不會擋，但名字會騙人：看到 `id` 會以為一列一個號碼，實際上 876 列共用同一個值。查詢寫成 `weather.id = weather_observation.id`，看起來像一對一，其實是一份 raw 對 876 列。Andrew 11/26 照建議：拿掉流水號 `id`，`raw_id` 名字留著。
+
+#### 4. 例外
+
+第 4 步「官方發布時間較新的才蓋過去」時，被更新的那列，`raw_id` 會換成較新那份的號碼。所以一份 raw 之後不一定還對到 876 列。
+
+核對依據：2026-11-26 實跑。測試庫一個用完就收回的 schema，用 `sql/practice/weather.sql`（當天 19:3x 版）建表，把 11/24 的真實回應存兩份、各寫進 876 列查回；Python 3.9.6、psycopg（Youbike/.venv）。
+
+### 2026-11-26：`ON CONFLICT` ＋ `excluded`：撞到已經有的列時怎麼辦
+
+**一句話：** `ON CONFLICT (鍵)` 決定「要寫的這一列，鍵跟表裡已經有的撞到時怎麼辦」；`excluded` 是「這次想寫、被擋下來的那一列」。`DO NOTHING` 跳過；`DO UPDATE SET 欄 = excluded.欄` 用新的蓋過去；後面再加 `WHERE`，決定什麼情況才蓋。
+
+問題（Andrew 11/26）：第 4 步「載入」的第 2、3 件看不懂，接著要把 `on conflict`＋`excluded` 的用法寫進筆記。
+
+#### 1. 為什麼氣象需要它
+
+同一個整點的觀測，官方大約每 10 分鐘重發一次（例如 19:08、19:18 兩份都是 19:00 的觀測）。所以同一站、同一個觀測時間，會一直被載入很多次。YouBike 的載入（`youbike.py` 第 38–50 行）是先 `SELECT` 查出已經有的列，在 Python 裡比對：一樣就跳過、不一樣就報錯。氣象改成一句 `INSERT` 就處理完。
+
+#### 2. 每一段的意思
+
+| 寫法 | 意思 |
+|---|---|
+| `INSERT INTO 表 (...) VALUES (...)` | 照常寫一列 |
+| `ON CONFLICT (站號, 觀測時間)` | 如果這兩欄跟表裡某一列一樣（撞到主鍵或 UNIQUE） |
+| `DO NOTHING` | 這一列就不寫，也不報錯 |
+| `DO UPDATE SET 氣溫 = excluded.氣溫, ...` | 把表裡那一列，改成這次想寫的值 |
+| `excluded.欄位` | 這次想寫、被擋下來的那一列的值 |
+| `表名.欄位`（例如 `weather_observation.publish_time`） | 表裡原本那一列的值 |
+| `WHERE excluded.publish_time > weather_observation.publish_time` | 只有這次的比較新才蓋；條件不成立就跟 `DO NOTHING` 一樣 |
+
+`ON CONFLICT` 括號裡的欄位，一定要剛好是主鍵或某個 UNIQUE。對不上會直接報錯。
+
+#### 3. 最小例子（書價，實跑）
+
+```sql
+create temp table book_price(isbn text, day date, price numeric, primary key (isbn, day));
+
+insert into book_price values ('A', '2026-01-02', 100)
+on conflict (isbn, day) do nothing;
+
+insert into book_price values ('A', '2026-01-02', 120)
+on conflict (isbn, day) do update set price = excluded.price
+where book_price.price is distinct from excluded.price;
+```
+
+```text
+第一次寫                    → rowcount 1，表裡 100
+同樣再寫一次（do nothing）   → rowcount 0，表裡 100
+價格變 120（do nothing）     → rowcount 0，表裡還是 100
+價格變 120（do update）      → rowcount 1，表裡變 120
+價格沒變（do update＋where） → rowcount 0，沒有動
+```
+
+**只讓比較新的蓋過去**（一個 isbn 一列，多一欄公告時間）：
+
+```sql
+insert into book_price values ('A', 120, '2026-01-02 11:00+08')
+on conflict (isbn) do update set price = excluded.price, announced_at = excluded.announced_at
+where excluded.announced_at > book_price.announced_at;
+```
+
+```text
+10:00 公告 100       → rowcount 1，表裡 100
+11:00 公告 120       → rowcount 1，表裡 120
+重播 10:00 那份       → rowcount 0，表裡還是 120
+同一份 11:00 再來     → rowcount 0，表裡還是 120
+不寫 where、重播 10:00 → 表裡變回 100（舊的蓋掉新的）
+```
+
+#### 4. 兩個坑
+
+```text
+ON CONFLICT 的欄位沒有 UNIQUE／主鍵
+→ there is no unique or exclusion constraint matching the ON CONFLICT specification
+
+更新時沒寫 loaded_at → 價格變了，loaded_at 沒變
+（default now() 只在新增時跑，DO UPDATE 要自己寫 loaded_at = now()）
+```
+
+#### 5. 對到氣象
+
+以 C0TB40 19:00 那列為例（19:18 的 21.1 是假設的值）：
+
+| 載入哪一份 | 表裡已經有這一列嗎 | 結果 | 表裡變成 |
+|---|---|---|---|
+| 19:08 發布 | 沒有 | 新增 | 21.3（19:08） |
+| 19:18 發布 | 有，19:18 比 19:08 新 | `DO UPDATE` 蓋過去 | 21.1（19:18） |
+| 19:08 那份再載一次 | 有，19:08 沒比 19:18 新 | `WHERE` 不成立，不動 | 21.1（19:18） |
+
+氣象這句的 `ON CONFLICT` 用 `(station_id, observe_time)`，也就是 `weather_observation` 的主鍵。蓋過去時，數值、代碼、`publish_time`、`raw_id` 都換成新的，`ingested_at` 要自己寫 `now()`。
+
+核對依據：書價例子 2026-11-24、11-26 在測試庫臨時表實跑（PostgreSQL 16.13、psycopg、Youbike/.venv）；21.3 是 11/26 19:08 那份真實回應裡 C0TB40 的氣溫，21.1 是為了說明假設的值。
+
+#### 用內容雜湊當版本：同一份檔不重存；`DO NOTHING` 也會用掉一個 id（2026-12-04 補）
+
+任務 8 的年度日曆是一個 CSV 檔，沒有「觀測時間」可以當鍵。可以用檔案內容的 sha256 當版本：（年度, sha256）設 UNIQUE，寫入時 `ON CONFLICT DO NOTHING`。同一份檔再抓一次不會多存；官方修訂時內容不同，就是新版本（data.gov.tw 上 114 年就有一份「1141020更新」的修訂檔，放在另一個網址）。
+
+最小例子（實跑，學校午餐菜單檔，測試庫的暫存表）：
+
+```python
+conn.execute("create temp table menu_file (id serial primary key, school text not null, body bytea not null, "
+             "body_sha256 text not null, unique (school, body_sha256))")
+for label, body in [('first fetch', b'mon,rice\ntue,noodle\n'),
+                    ('same file again', b'mon,rice\ntue,noodle\n'),
+                    ('school revised it', b'mon,rice\ntue,dumpling\n')]:
+    version = hashlib.sha256(body).hexdigest()
+    row = conn.execute("insert into menu_file (school, body, body_sha256) values (%s, %s, %s) "
+                       "on conflict (school, body_sha256) do nothing returning id", ('A', body, version)).fetchone()
+    print(f'{label:18s} version={version[:12]}  inserted id={row[0] if row else None}')
+```
+
+```text
+first fetch        version=e5c1e5509e50  inserted id=1
+same file again    version=e5c1e5509e50  inserted id=None
+school revised it  version=3ba762f7177b  inserted id=3
+rows kept: 2
+```
+
+- 同一份檔第二次：`DO NOTHING`，`returning` 沒有回傳任何列。
+- 改過的檔拿到 id 3，不是 2：序號在檢查衝突之前就取了，沒寫進去的那次也用掉一個。所以 id 會跳號，不能用 id 連不連號判斷有沒有漏資料。
+- 業界常見：用 checksum 判斷檔案有沒有變（data lake 的 ingestion manifest、content-addressed storage）。
+
+核對依據：2026-12-04 在 youbike_test 的暫存表實跑（連線結束就刪），sha256 在 Python 端算。
+
+### 2026-12-08：raw 存原檔、`calendar_day` 存解析結果：`calendar.body` 跟 `calendar_day` 的關係
+
+**一句話：** 內容是同一份官方日曆，但 `calendar.body` 是原檔本身（抓一次一列，一個 byte 都不改），`calendar_day` 是從它解析、驗證出來的結果（一天一列）。`calendar_day` 可以從 `body` 重建，反過來不行。
+
+問題（Andrew 12/08）：所以 calendar 裡面的 body……其實就是 calendar_day？
+
+#### 1. 實際長怎樣（官方 2026 檔實跑）
+
+```text
+calendar.body: one value, 6499 bytes, starts with:
+   b'\xef\xbb\xbf\xe8\xa5\xbf\xe5\x85\x83...,\r\n20260101,\xe5\x9b\x9b,2,\xe9\x96\x8b...'
+calendar_day: 365 rows, the first three as store_calendar_day would insert them (raw_id, local_date, is_holiday, note):
+   ('<raw_id>', '2026-01-01', 'Y', '開國紀念日')
+   ('<raw_id>', '2026-01-02', 'N', None)
+   ('<raw_id>', '2026-01-03', 'Y', None)
+```
+
+`body` 開頭的 `\xef\xbb\xbf` 是 BOM，後面是標題列「西元日期,星期,是否放假,備註」，再來才是一天一行；`calendar_day` 是同一份內容解析後的樣子。
+
+#### 2. 兩張表對照
+
+| | `calendar.body` | `calendar_day` |
+|---|---|---|
+| 一列代表 | 抓一次的一整份檔（一年） | 一天 |
+| 2026 年有幾列 | 1 列（6,499 bytes） | 365 列 |
+| 內容 | 官方原檔，一個 byte 都不改：BOM、標題列、星期欄、0／2 代碼、空的備註都在 | 驗證過的值：日期、Y／N、備註（空的變 NULL）；星期只拿來核對，不存 |
+| 同一年有新版本時 | 原版、修訂版各留一列（`unique(year, sha_256)` 擋掉同一版重存） | 每天只留最新版，`raw_id` 指回它來自哪一份 |
+| 誰寫的 | `store_raw` | `store_calendar_day`，讀 `body` 解析出來的 |
+
+#### 3. body 怎麼變成 calendar_day：`store_calendar_day`（`src/extract/office_calendar.py` 第 36–58 行）
+
+1. **第 37–40 行，讀原檔：** 用 `raw_id` 讀出那一份的 `body` 和 `year`。`where id = %s` 用的是主鍵，一定只對到一列；`year` 只是順便讀出來的欄位，不是找的條件。同一年可以有好幾份（原版、修訂版），各有自己的 id，用 `store_raw` 剛回傳的 id 找，就剛好拿到剛存的那一份。
+2. **第 42 行，拆成一天一個 dict：** `utf-8-sig` 解碼（去掉 BOM），`csv.DictReader` 變成 365 個 dict，鍵是「西元日期、星期、是否放假、備註」。原檔是 CSV，直接用 csv 讀；先轉成 JSON 再 `model_validate_json` 反而多一道（實測每份 1.16 ms 對 1.53 ms，結果一樣）。天氣用 `model_validate_json`，是因為氣象署的原檔本來就是 JSON。
+3. **第 44 行，整份驗證：** `Office_Calendar(year=year, days=rows)`，任何一列不合格就丟例外，一列都不存。
+4. **第 46–58 行，寫進 `calendar_day`：** 在一個交易裡逐列 upsert；同一天已經有資料時，只有這次的 `raw_id` 比較新（官方修訂版）才更新。
+
+#### 4. 為什麼要分兩層
+
+- **可以重建：** 解析規則改了、`calendar_day` 寫壞了，拿 raw 的 `body` 重跑 `store_calendar_day` 就回來。反過來不行：`calendar_day` 丟了星期欄、標題列，也只留最新版，回不去原檔。
+- **修訂版有地方放：** 原版、修訂版在 raw 各留一列；`calendar_day` 每天只留最新版。
+- **出錯好查：** 哪一天的值怪怪的，看 `raw_id` 就知道是哪一份原檔，可以直接打開核對。
+- **三個來源同一套：**
+
+| 來源 | 原檔（raw） | 解析後（一個東西一列） |
+|---|---|---|
+| YouBike | `raw_bytes.body` | `response` |
+| 天氣 | `weather.body` | `weather_observation` |
+| 日曆 | `calendar.body` | `calendar_day` |
+
+#### 5. 面試會怎麼問
+
+- 為什麼原始資料要另外存一份，不直接存解析後的表？（重建、稽核、官方修訂、解析規則會變）
+- 原始層跟標準化層各自用什麼當鍵？（raw：每抓一次一個 id；標準化：一天一列，`raw_id` 記來源）
+- 官方修訂了檔案，你的表怎麼更新？舊版還找得到嗎？
+
+核對依據：`src/extract/office_calendar.py` 第 36–58 行（2026-12-08 15:49 存檔）、`sql/practice/calendar.sql` 第 1–17 行；實跑用官方 2026 CSV（6,499 bytes，下載到 scratchpad）與 `office_calendar_model.py`（12/08 15:55 函式改名後），只在記憶體裡解析，沒寫資料庫。
+
+### 2026-12-08：整份日曆包在一個交易裡（`with conn.transaction()`）：要嘛 365 天一起存，要嘛一天都不存
+
+**一句話：** `store_calendar_day` 的連線開著 autocommit，不包交易的話每一次 `INSERT` 都會自己馬上存進去，寫到一半出錯就留下一半；包在 `with conn.transaction():` 裡，整份一起存或一起回滾。dbt 寫 mart 的情況見第 7 節 11/23「寫到一半中斷會怎樣」那則，道理一樣。
+
+問題（Andrew 12/08）：那為什麼是用 transaction？
+
+#### 1. 不包交易會怎樣（實跑）
+
+`src/extract/office_calendar.py` 第 32 行開連線時是 `psycopg.connect(dsn, autocommit=True)`：沒有交易包著，每一句 SQL 都是自己一個交易，執行完就存進去。
+
+不同情境的例子：商店價格表寫三列，第三列的 -5 違反 `check (amount >= 0)`（測試庫的暫存表）：
+
+```text
+no transaction   -> rows left after the error: 2
+with transaction -> rows left after the error: 0
+365 rows: one commit per row 146 ms, one commit for all 27 ms
+```
+
+沒包交易，出錯後前兩列還留著；包了交易，三列一起回滾。
+
+#### 2. 換成日曆會怎樣
+
+- **不包：** 官方修訂版寫到第 200 天時斷線，前 199 天已經換成新版、後面還是舊版，`calendar_day` 變成兩個版本混在一起，dim_date 讀到的就是混過的資料，也沒有地方記錄哪幾天換了。
+- **包了：** 這次的修訂整個沒寫進去，表還是完整的舊版，修好重跑一次就好。
+- **讀的人：** 寫入途中別人（例如 dbt）在讀 `calendar_day`，看到的只會是「全部舊版」或「全部新版」，不會讀到半套。
+
+#### 3. 驗證都過了，為什麼還會失敗
+
+Pydantic（第 44 行）只檢查檔案內容。寫進資料庫時還可能：
+
+- 斷線、逾時；
+- 被表上的約束擋下，例如 `is_holiday` 只能是 Y／N、`raw_id` 要對得到 `calendar` 的某一列。
+
+#### 4. raw 刻意不放在同一個交易裡
+
+第 33 行 `store_raw` 先自己存進去（autocommit），第 34 行才解析、寫 `calendar_day`。解析或寫入失敗時，原檔還在，改好之後可以用它重跑；如果 raw 也包在同一個交易裡，失敗時連原檔都一起回滾，就沒得重跑。YouBike、天氣也是「raw 先存」，`src/extract/weather.py` 的 `store_weather_observation` 也是同一個寫法（`with conn.transaction():` 包住逐列寫入）。
+
+#### 5. 順帶的好處：只 commit 一次比較快
+
+上面實跑的 365 列：每列各 commit 一次 146 ms，全部一次 commit 27 ms。這是暫存表的數字；正式表每次 commit 還要寫交易紀錄（WAL）到 WD_BLACK，差距通常更大。
+
+#### 6. 面試會怎麼問
+
+- autocommit 是什麼？什麼時候要自己開交易？
+- 一批資料寫到一半失敗，你怎麼確保不會留下一半？
+- 原始資料跟解析後的資料，要不要放在同一個交易？為什麼？
+
+核對依據：`src/extract/office_calendar.py` 第 32–34、44、46–58 行（2026-12-08 15:49 存檔）、`src/extract/weather.py` 的 `store_weather_observation`；例子在測試庫的暫存表跑，連線結束就消失，沒留資料。
+
+### 2026-12-08：`source_version` 記的是哪一版官方檔：為什麼用 `sha_256`，不用 `raw_id`
+
+**一句話：** `source_version` 記「這一天的日曆資料是哪一版官方檔給的」，值是原檔內容的 sha256，也就是第 1 步存在 `calendar.sha_256` 的那個值。`raw_id` 是這筆在這個資料庫裡的編號，換資料庫或重建就會變；sha256 只跟內容有關，同一份檔到哪裡都一樣，所以版本用 sha256。`raw_id` 照樣留著，當接回 raw 的鑰匙、判斷誰比較新。
+
+問題（Andrew 12/08）：source_version 是幹嘛的？為什麼是用 sha_256 而不是直接用 raw_id 當作 source_version？
+
+#### 1. sha256 是檔案的指紋（實跑）
+
+不同情境的例子：學校的午餐菜單檔。
+
+```text
+Monday fetch               version=e5c1e5509e50
+Tuesday fetch, same file   version=e5c1e5509e50
+school fixed one dish      version=3ba762f7177b
+```
+
+內容一樣，指紋就一樣；改了一道菜（一個字），指紋就完全不同。
+
+#### 2. 用途：跟 B 的版本欄是同一個概念
+
+B 有兩個版本欄 `youbike_last_ingested_at`、`weather_ingested_at`，用來知道「這列是用哪一版資料算的，版本變了就重算」（見第 7 節 12/04 載入時間那則）。`source_version` 是日曆版的同一件事：
+
+- **查得到來源：** dim_date 說 10/26 放假，看 `source_version` 就知道是哪一版官方檔說的。
+- **官方修訂時知道要重算哪幾天：** 像 114 年那份「1141020更新」，用新檔載入的日期，`source_version` 會變成新的指紋；第 4 步的「來源修訂與 mart 重算」就靠它找出版本變了的日期。
+- **D29 的驗收：** 「保存 source version」就是這一項。
+
+**為什麼用內容的指紋，不像 B 用載入時間：** 年度檔一年可能抓很多次，內容通常都沒變。用載入時間的話，每抓一次都會被當成新版本，下游就白白重算；用指紋的話，內容一樣就是同一版，只有官方真的改了才算新版本。
+
+#### 3. 為什麼不用 `raw_id`（實跑）
+
+同一份菜單檔，存在不同資料庫、或重建之後：
+
+```text
+test          raw_id=1  sha256=e5c1e5509e50
+prod          raw_id=2  sha256=e5c1e5509e50
+test rebuilt  raw_id=2  sha256=e5c1e5509e50
+```
+
+三列都是同一份檔。拿 `raw_id` 當版本會誤判：
+
+1. **測試庫和正式庫對不起來：** 正式庫先存過別的檔，同一份官方檔在兩邊的號碼不一樣，`source_version` 就對不上，沒辦法拿來對帳。
+2. **重建後被當成新版本：** 自動編號重建後會接著往下算，內容沒變、號碼變了，下游以為官方修訂了，白白重算全部日期。
+3. **跟官方檔對不起來：** 任何人下載官方 CSV 算一次 sha256，就能跟 `source_version` 比對是不是同一份；`raw_id` 離開這個資料庫就沒有意義。
+
+誠實補一句：在同一個資料庫裡，`unique(year, sha_256)` 擋掉同一版重存，所以 `raw_id` 其實也分得出版本；差別出在換資料庫、重建的時候。
+
+#### 4. 兩個欄位的分工
+
+| 欄位 | 回答什麼 | 用在哪 |
+|---|---|---|
+| `raw_id` | 哪一筆、誰比較晚存 | 接回 `calendar` 的鑰匙（`calendar_day.raw_id = calendar.id`）；第 2 步決定③：`raw_id` 比較大的才能蓋掉舊的 |
+| `sha_256`（當 `source_version`） | 哪一份內容 | 版本：換資料庫、重建都不變，能跟官方原檔核對 |
+
+#### 5. 在 dbt 怎麼拿到：`stg_calendar_day`
+
+`calendar_day` 每一天只記 `raw_id`；用 `raw_id = calendar.id` 接上 raw 表，把 `sha_256` 取名成 `source_version` 一起選出來。每個 `raw_id` 只會對到 `calendar` 的一列，所以接完列數不會變。不同情境的例子（圖書館開館表，測試庫唯讀用 VALUES 跑）：
+
+```text
+day        | is_open | raw_id | source_version
+2026-03-02 | True    | 1      | e5c1e550...
+2026-03-03 | False   | 2      | 3ba762f7...
+2026-03-04 | True    | 1      | e5c1e550...
+```
+
+三天各自帶著來源檔的版本：3/3 來自修訂的第 2 個檔，其他兩天來自第 1 個檔；進來 3 列，出去也是 3 列。
+
+#### 6. 面試會怎麼問
+
+- 資料的版本要怎麼定？用自動編號、載入時間，還是內容雜湊？各有什麼問題？
+- 同一份來源檔在測試和正式環境，怎麼確認是同一版？
+- 上游修訂了資料，你怎麼知道下游哪些要重算？
+
+核對依據：`sql/practice/calendar.sql`（`unique(year, sha_256)`）、`dbt/models/staging/stg_calendar_day.sql`（2026-12-08 16:52 存檔：已用 `raw_id` 接 `calendar`，還沒選 `sha_256 as source_version`）、第 2 步決定③（2026-12-07）；例子在 scratchpad 實跑（指紋與 `raw_id` 兩個例子不連網、不連資料庫；版本那個 join 在測試庫唯讀用 VALUES 跑）。
+
+### 2026-12-08：`calendar_day` 的 `raw_id` 為什麼不能 unique：它是「哪一份檔」的編號，不是「哪一天」
+
+**一句話：** `raw_id` 不是每一天的編號，是「這一天的資料來自哪一份原始檔」的編號。一年一份檔，那一年的 365 天都帶同一個 `raw_id`，所以一定會重複，不能 unique。一天一列、該 unique 的是 `local_date`。
+
+問題（Andrew 12/08）：拿掉 `raw_id` 的 unique？可是一天一個 id 不是應該 unique？`calendar_day` 不同天不會給不同 `raw_id`？
+
+#### 1. 實際資料（測試庫，12/08 唯讀查）
+
+```text
+raw_id | file_year | days | first_day  | last_day
+1      | 2026      | 365  | 2026-01-01 | 2026-12-31
+2      | 2027      | 365  | 2027-01-01 | 2027-12-31
+
+rows | distinct_days
+730  | 730
+```
+
+`raw_id` 在 730 列裡只有 2 種值；`local_date` 730 列就有 730 個不同日期。
+
+#### 2. 程式怎麼讓 365 天帶同一個 `raw_id`（`src/extract/office_calendar.py`，12/08 的存檔）
+
+1. `store_raw`（第 20–31 行）：整份年度 CSV 只 insert 一列進 `calendar`，資料庫回給它一個 id，例如 1。
+2. 第 38 行：`raw_id = store_raw(...)`，`raw_id` 就是那個 1。
+3. 第 39 行：把這個 `raw_id` 交給 `store_calendar_day`。
+4. 第 52 行起的迴圈 `for day in r.days`：365 天各 insert 一列。每列會變的只有日期、是否放假、備註；`raw_id` 是同一個變數，迴圈裡沒變過。
+
+`calendar_day` 自己沒有自動編號的欄位，主鍵是 `local_date`。`raw_id` 是從 `calendar` 抄過來的，不是 `calendar_day` 產生的。
+
+#### 3. 同樣的模式：訂單和明細（實跑，不同情境）
+
+```text
+insert order_line: milk | order_id = 7
+insert order_line: bread | order_id = 7
+insert order_line: eggs | order_id = 7
+```
+
+一張訂單存一次、拿到一個 id，底下每一行明細都抄同一個訂單 id。明細表的 `order_id` 一定重複；每行明細唯一的是別的欄位。
+
+#### 4. 測試該放哪（`dbt/models/marts/dim_date.yml`）
+
+| 欄位 | `unique` | 原因 |
+|---|---|---|
+| `local_date` | 要 | 一天一列，日期不能重複（D29「日期唯一」） |
+| `raw_id` | 不能 | 一份檔的每一天都帶同一個值，730 列只有 2 種，一定 FAIL |
+
+`raw_id` 要檢查的是「有沒有值」（`not_null`），不是「有沒有重複」。
+
+#### 5. 跟天氣那則是同一件事
+
+11/26 那則：`weather` 一份 raw 對 876 個站，876 列帶同一個 `raw_id`。這裡：`calendar` 一份 raw 對 365 天，365 列帶同一個 `raw_id`。兩個都是一對多：在 raw 表裡 id 是唯一的（`calendar.id` 是主鍵），抄到標準化表之後就會重複。
+
+#### 6. 面試會怎麼問
+
+- 外鍵欄位可以設 unique 嗎？什麼時候是一對一、什麼時候是一對多？
+- 一張表的 grain（一列代表什麼）怎麼判斷？unique 測試該放在哪個欄位？
+
+核對依據：測試庫 `calendar`、`calendar_day`（2026-12-08 唯讀查詢）、`src/extract/office_calendar.py`（12/08 存檔）、`dbt/models/marts/dim_date.yml`；訂單例子在 scratchpad 實跑（不連網、不連資料庫）。
+
+### 2026-12-08：同一個名字兩種意思：`calendar_day` 的「是否放假」改叫 `is_day_off`，`dim_date` 的 `is_holiday` 不改
+
+**一句話：** 「放不放假」和「是不是假日」是兩件事：週六、週日放假，但不是假日。兩件事都叫 `is_holiday`，寫 SQL 和測試時就只能靠註解分辨哪個是哪個；所以來源那欄改叫 `is_day_off`（true／false），`is_holiday` 只留給 `dim_date` 算出來的「放假而且有備註」。
+
+問題（Andrew 12/08）：看起來是全面把 `is_holiday` 改成 `is_day_off`？答：不是全面，只改指「是否放假」的那些；`dim_date` 算出來的 `is_holiday` 照樣叫 `is_holiday`。
+
+（12/08 19:20 更新：Andrew 後來決定 `dim_date` 拿掉 `is_holiday`、`holiday_name`，見第 7 小節。第 1–4 小節保留當時的說明，其中「照樣叫 `is_holiday`」的部分已經不適用。）
+
+#### 1. 兩個欄位各是什麼意思
+
+| 欄位 | 在哪 | 意思 | 怎麼來 | 2026 年幾天是 true |
+|---|---|---|---|---|
+| `is_day_off`（原本叫 `is_holiday`、存 Y／N） | `calendar_day`、`stg_calendar_day` | 政府機關那天放不放假（官方的「是否放假」：2 放假、0 上班） | 官方 CSV 直接轉成 true／false | 120 天＝週末 104 天＋平日放假 16 天 |
+| `is_holiday` | `dim_date` | 政府公告的假日或補假：放假而且有備註 | `dim_date` 用 `is_day_off` 和 `note` 算出來 | 22 天（其中 6 天剛好是週末） |
+
+#### 2. 真資料：2026 國慶連假那幾天
+
+測試庫 12/08 載入的 `calendar_day`，唯讀查詢：
+
+| 日期 | 星期 | `is_day_off` | 備註 | `is_holiday` |
+|---|---|---|---|---|
+| 2026-10-09 | 五 | true | 補假 | true |
+| 2026-10-10 | 六 | true | 國慶日 | true |
+| 2026-10-11 | 日 | true | （沒有） | false |
+| 2026-10-12 | 一 | false | （沒有） | false |
+
+10/11 放假，但只是一般的週日，不是假日。如果把「放假」直接當成「假日」，2026 年會多出 98 天假日（120－22），全是一般的週末。
+
+#### 3. 同名的時候出了什麼狀況
+
+- `dim_date.sql` 要寫成「`is_holiday = 'Y' and note is not null` … `as is_holiday`」：同一行裡，右邊的 `is_holiday` 是 stg 的 Y／N，`as` 後面的是新算出來的。只能靠「注意同名」的註解提醒，unit test 的 given 和 expect 也都叫 `is_holiday`，意思卻不一樣。
+- 存 Y／N：每個用的人都要記得 Y 是放假，判斷時還要寫 `= 'Y'`；存 boolean 就能直接拿來判斷，資料庫也保證只有 true／false。
+- 12/07 第 2 步決定②就是「是否放假存成 boolean `is_day_off`」；實作一開始沿用了 `is_holiday`＋Y／N，12/08 檢查時對出跟決定不一樣。
+
+#### 4. 改了哪些、哪些不改
+
+改成 `is_day_off`（指「是否放假」的那些）：
+
+| 檔案 | 位置 | 狀態（寫這則時，12/08 19:0x） |
+|---|---|---|
+| `sql/practice/calendar.sql` | 第 13 行：`is_day_off BOOLEAN NOT NULL` | 已改（19:00） |
+| `src/extract/office_calendar.py` | 第 58、62、66 行：直接存 `day.is_day_off` | 已改（19:00） |
+| `dbt/models/staging/sources.yml` | 第 69 行 | 還沒改 |
+| `dbt/models/staging/stg_calendar_day.sql` | 第 2 行 | 還沒改 |
+| `dbt/models/marts/dim_date.sql` | 第 8–10 行拿來判斷的那個（`= 'Y'`、`= 'N'` 一起拿掉）、第 2、4 行註解 | 還沒改 |
+| `dbt/models/marts/dim_date_unit_tests.yml` | 第 21–24 行 given 改成 `is_day_off: true／false`、第 5–7 行註解 | 還沒改 |
+
+照樣叫 `is_holiday`（`dim_date` 算出來的「假日」）：
+
+| 檔案 | 位置 |
+|---|---|
+| `dbt/models/marts/dim_date.sql` | 第 9 行 `as is_holiday` |
+| `dbt/models/marts/dim_date.yml` | 第 12 行 |
+| `dbt/models/marts/dim_date_unit_tests.yml` | 第 27–30 行 expect |
+
+改完兩個名字不一樣了，`dim_date.sql` 第 4 行和 unit test 第 5 行那段「注意同名」的註解就可以拿掉。
+
+#### 5. 什麼時候要改名
+
+- 意思沒變，就沿用同一個名字：`local_date` 從 `calendar_day` 一路到 `dim_date` 都是「那一天」。
+- 意思變了，名字就要跟著變：從「放不放假」變成「是不是假日」，就算是用同一欄算出來的，也不能沿用名字。
+- 全專案搜尋舊名字時，要一處一處看它指哪個意思，不能全部取代：這次 `is_holiday` 有 6 個檔要改、3 處要留。
+
+#### 6. 面試會怎麼問
+
+- staging 和 mart 有兩個欄位同名、意思卻不同，會出什麼問題？怎麼避免？
+- 布林欄位用 Y／N 字元還是 boolean？各有什麼取捨？
+- 日期維度表的「假日」怎麼定義？週末算不算？補班日（週六要上班）怎麼處理？
+
+#### 7. 後來：`dim_date` 拿掉 `is_holiday`、`holiday_name`（12/08 19:20）
+
+Andrew 接著問：週末和國定假日不是一樣嗎？以這個專案來說 `is_holiday`、`holiday_name` 有必要嗎？查了規格和課表：後面沒有任何一步拿它們來計算（D30 通勤時段看 `is_workday`，D31 看版本），只出現在 `dim_date` 的欄位清單、D29 驗收的「holiday 分開」、「假日名稱只取有來源的備註」。Andrew 決定拿掉。
+
+依據：正式庫唯讀查，每站「可借車數」在一小時內的變動（最多減最少）當活躍度。這是 :00、:30 兩次採樣之間的變動，不是借車次數（快照不等於交易），拿來比不同天的同一個時段夠用。
+
+| 比較 | 日期 | 那天 | 每站平均變動 |
+|---|---|---|---|
+| 平日早上 8 點 | 10-09（五） | 補假，放假 | 2.15 |
+| | 10-16（五） | 一般上班日 | 3.67 |
+| | 10-26（一） | 補假，放假 | 1.87 |
+| | 10-19（一）、11-02（一） | 一般上班日 | 3.61、3.58 |
+| 週末白天 8–20 點 | 10-10（六） | 國慶日 | 2.42 |
+| | 10-17（六） | 一般週六 | 2.48 |
+| | 10-25（日） | 光復節 | 2.18 |
+| | 10-18（日）、11-01（日） | 一般週日 | 2.25、2.15 |
+
+平日放假那天早上的變動少了約四成，週末的國定假日跟一般週末幾乎一樣：對 YouBike 來說，重要的是那天放不放假（`is_workday`），不是它是不是國定假日。（10/24 白天、10/23 早上 8 點每站變動都是 0，那段時間每小時可能只有一筆樣本，沒拿來比。）
+
+拿掉之後：
+
+- `dim_date` 只留 `weekday`、`is_weekend`、`is_workday`（加上年、月、季、`source_version`）；官方備註照樣放在 `note`，要知道某天是哪個假日看 `note`。
+- 同名的問題整個消失：`dim_date` 已經沒有叫 `is_holiday` 的欄位。
+- unit test 的四列還是各抓一種錯：03-07 是唯一「放假但沒備註」（`is_workday` 寫成「有備註的放假才不上班」會錯）；10-09 是唯一平日；10-25 是唯一週日（`dow` 和 `isodow` 的差別）；2025-02-08 是唯一「上班而且有備註」（補班）。
+- 規格的 `dim_date` 欄位清單和 D29 驗收改成「weekday／weekend／workday 分開」。
+
+核對依據：測試庫 `calendar_day`（2026-12-08 18:08 載入，唯讀查詢 2026 年：放假 120 天、週末 104 天、平日放假 16 天、有備註 22 天、放假而且有備註 22 天、其中週末 6 天、上班日有備註 0 天）、`sql/practice/calendar.sql`（12/08 19:00:09 存檔）、`src/extract/office_calendar.py`（19:00:15）、`dbt/models/marts/dim_date.sql`（18:54:10）、`dbt/models/staging/stg_calendar_day.sql`（18:49:17）、`dbt/models/staging/sources.yml`（18:31:57）、`dbt/models/marts/dim_date_unit_tests.yml`（17:15:01）、12/07 第 2 步決定②④。
