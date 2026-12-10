@@ -3555,6 +3555,67 @@ HashAggregate  (cost=3574.97..3738.82 rows=2185 width=57)
 
 核對依據：2026-12-04 實查。dbt-core 1.12.6 安裝檔（`Youbike/.venv-dbt`）的 `view.sql`、`view/drop.sql`、`incremental.sql`；第 1 小節在測試庫的暫存 schema `notes_cascade_demo` 實跑，跑完已刪除；正式庫的物件類型、11:47 nearest 與 mapping 不存在、`int_weather_station_hourly` 那段查詢，都用唯讀連線；`EXPLAIN` 在測試庫跑（`dbt.int_station_hourly_availability`，資料比正式庫少，計畫的形狀一樣）。
 
+#### 不是所有 mart 都用 table；三個常見誤解；上游 table 重建也會刪掉 view（2026-12-10 補）
+
+問題（Andrew 12/10，任務 8 第 3 步看到 `mart_station_hourly_calendar.sql` 第 1 行要寫 `materialized='table'` 時）：「要怎麼判斷是不是要用table?是所有mart都用table嗎？」「重建很快，為什麼不是view?」「所以要計算就要存table、會更新就要increment、純展示就是view?」
+
+結論：**不是所有 mart 都用 table，要一個模型一個模型看。** 先看這段 SQL 輕不輕、會不會常被查，再看存起來的話整張重建要多久、舊列會不會變。「重建很快」比的是 table 的 build 成本；view 本來就不用 build，所以要不要用 view，看的是另外兩件事：上游會不會被整張重建（會把 view 一起刪掉），以及每次查詢都要重算的成本。
+
+##### 1. 三個常見誤解
+
+| 說法 | 要修正的地方 | 專案裡的反例 |
+|---|---|---|
+| 要計算就存 table | 三種都會算，差在什麼時候算：view 每次被查才算，table 和 incremental 在 build 時算好存起來 | `int_station_hourly_availability` 用 group by 算每站每小時的 min、max、avg，是真的在計算，但它是 view：主要是 `mart_station_hourly` 在讀，算完就存進 mart（incremental） |
+| 會更新就用 incremental | table 也會更新，只是整張重建；幾乎所有資料都會更新，所以「會不會更新」分不出該用哪種。要看整張重建要多久、舊列會不會變 | `int_station_weather_nearest`、`int_station_weather_mapping` 每小時都在更新，但列數跟站數差不多，整張重建很快，所以是 table；`dim_date` 會修訂，也是 table |
+| 純展示就用 view | 剛好相反：專案裡的 view 都是給下游 dbt 模型讀的中間步驟；給 Metabase 展示、會一直被查的，通常存成 table 或 incremental，查起來才快 | `stg_*`、`int_station_hourly_availability`、`int_weather_station_hourly` 都是 view，沒有拿來展示 |
+
+##### 2. 比較準的判斷：依序問兩個問題
+
+1. 這段 SQL 輕不輕？會不會常被查？
+   - 輕、查得少、又要永遠最新 → view。
+   - 計算重，或會常被查（例如給 Metabase）→ 存起來，接著問第 2 題。
+2. 存起來的話，整張重建要多久？
+   - 很快（資料小）→ table。上游改了舊資料，下次重建就自動對。
+   - 很久（資料大、一直長）→ incremental。舊列會變的話，要自己寫「哪些列要重算」，像 B（`mart_station_hourly_youbike_merge.sql`）第 32–40 行比兩個版本那段。
+
+dbt 官方文件的建議順序也是這樣：先用 view；查太慢再改 table；table 重建太久再改 incremental（best practices 的 materializations 指南）。官方另外建議：會被 BI 工具查的、或有多個下游的，用 table。上面 12/04「怎麼選」那節是細項，這兩題是先後順序。
+
+專案現在的建法（`dbt_project.yml` 沒設 `materialized`，沒寫的模型就是 view）：
+
+| 建法 | 模型 |
+|---|---|
+| view | `stg_youbike_snapshot`、`stg_weather_observation`、`stg_calendar_day`、`int_station_hourly_availability`、`int_weather_station_hourly` |
+| table | `int_station_weather_nearest`、`int_station_weather_mapping`、`dim_date`、`mart_station_hourly_calendar`（任務 8 第 3 步） |
+| incremental | `mart_station_hourly`、B（`mart_station_hourly_youbike_merge`） |
+
+##### 3. 上游是 table，重建時一樣會刪掉建在它上面的 view（實測）
+
+12/04 第 1 小節實測的是上游 view 重建。上游是 table 也一樣：dbt 重建 table 時先建新表（`__dbt_tmp`），dbt-core `materializations/models/table.sql` 第 42 行把舊表改名成 `__dbt_backup`，第 46 行把新表改成正式名字，第 59 行刪掉 backup；Postgres 刪 table 的語法在 dbt-postgres `relations/table/drop.sql` 第 2 行：`drop table if exists … cascade`。view 認的是舊表，舊表被 cascade 刪掉時，view 跟著被刪。
+
+測試庫用暫存表照這四步實跑（價目表 `price_list` 是 table，`price_view` 建在它上面；暫存表在連線關掉時就消失）：
+
+```text
+before rebuild: view exists = True | view gives [(1, 60)]
+  NOTICE: drop cascades to view price_view
+after rebuild:  view exists = False | table has [(1, 35)]
+```
+
+**放回 YouBike：** 如果 `mart_station_hourly_calendar` 用 view，`dim_date`（table）每次重建都會把它刪掉。同一輪 `tag:calendar` 會在 `dim_date` 之後把它建回來，平常看不出來；但那一輪只要 mart 沒建成，view 就不見了，查它的人直接報錯。例如 mart 的 unit test 沒過，dbt 會跳過 mart（這是照 build 的順序推的，沒有實跑）。用 table 的話，`dim_date` 重建刪不到它，至少還留著上一版。
+
+##### 4. `mart_station_hourly_calendar` 為什麼現在用 table（2026-12-08 Andrew「照建議」）
+
+- 之後會被拿去分析，會常被查，所以要存起來。
+- 現在資料小（12/08 測試庫的 B 是 3,652 列），整張重建很快；日曆修訂（例如政府改了放假日）時，整張重建就會跟著改。用 incremental 的話，已經建好的舊列不會變。
+- view 真正比較好的地方是新資料馬上看得到：B 每小時進新資料，view 下次查就看得到；table 要重新 build 才有。第 3 步只在測試庫手動 build，這點還沒有差別。
+- 第 4 步上正式排程時，table 要排在 B 後面每小時重建。12/08 測試庫的 B 每個小時 1,826 列，照這個算一天約 4.4 萬列、一年約 1,600 萬列；到時整張重建太久，就改 incremental，並且加上「日曆改了哪幾天，就重算那幾天的列」。
+
+##### 5. 面試怎麼問
+
+- 「view、table、incremental 你怎麼選？」→ 先看計算輕重和被查的次數，再看整張重建的成本和舊列會不會變；從 view 開始，查太慢改 table，重建太久改 incremental。
+- 「incremental 遇到上游修正舊資料（例如假日表改了）怎麼辦？」→ 記下每列用的上游版本，版本變了就重算那些列（像 B 比 `youbike_last_ingested_at`、`weather_ingested_at`）；或定期 full refresh。
+
+核對依據：2026-12-10 實查。各模型的建法讀自 `dbt/models` 各檔的 config，`dbt_project.yml` 沒有設 `materialized`；dbt-core 與 dbt-postgres 的行號讀自 `Youbike/.venv-dbt` 的安裝檔；第 3 小節的 script 只放 scratchpad，在測試庫用暫存表跑一次；dbt 官方建議查自 docs.getdbt.com 的 materializations best practices；B 的列數是 12/08 唯讀查測試庫 `dbt.mart_station_hourly_youbike_merge`（12-03 14:00、12-04 13:00 兩個小時各 1,826 列）。
+
 ### 2026-11-13：staging、intermediate、mart 怎麼分工，需求來了改哪一層；mart 怎麼寫
 
 問題：`mart_station_hourly` 看起來和 `int_station_hourly_availability` 一模一樣，為什麼還要 mart？intermediate 是不是一個來源一張、mart 才整合多來源？一張 intermediate 該放多少、事先怎麼知道要做哪些、新需求來了改哪一層？

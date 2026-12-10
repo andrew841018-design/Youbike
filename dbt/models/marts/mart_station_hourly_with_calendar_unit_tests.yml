@@ -1,0 +1,50 @@
+unit_tests:
+  # 一個 test：用台北日期接 dim_date，旗標分開、通勤時段半開。時間都寫台北（+08）；slot_hour 是那一小時的開始。
+  # 2026-12-08 Andrew「照建議」：接在 B 上、用 left join 接 dim_date；dim_date 沒有那天時 weekday、is_weekend、is_workday 是 NULL，
+  # is_rush_hour 在通勤時段是 NULL、其他時段是 false。通勤時段＝上班日的 07:00–09:00、17:00–19:00（半開：7、8、17、18 點算）。
+  # model 跟著檔名（mart_station_hourly_with_calendar）；模型再改名要一起改，找不到 model 整個 dbt（含正式排程）會解析失敗。
+  # dim_date 只放 2026-10-12、2025-02-08、2026-10-09 三天：不放 10-11（第一列的 UTC 日期），也不放 2028-01-03（最後一列）。
+  # 2026-12-10 Andrew「拿掉」：輸出不留 slot_hour（模型用 dbt_utils.star 的 except 拿掉），所以 expect 不寫 slot_hour；一列靠 station_id、local_date、local_hour 分開（台灣沒有夏令時間，不會重複）。given 照樣要 slot_hour，模型用它算台北日期和小時。
+  #
+  # 每列在抓什麼錯（2026-12-08 在副本用參考模型改壞實測，每列都有只有它抓得到的錯）：
+  # - 2026-10-12 07:00（週一上班日，UTC 是前一天 23:00）：日期用 UTC 算會變 10-11、接不到 dim_date；早上起點寫成 > 7 會變 false
+  # - 2026-10-12 09:00：早上結束寫成 between 7 and 9（或 <= 9）會變 true
+  # - 2026-10-12 17:00：漏了傍晚時段會變 false
+  # - 2026-10-12 19:00：傍晚結束寫成 <= 19 會變 true
+  # - 2025-02-08 08:00（補班的週六）：寫成「上班日而且週一到週五」會變 false
+  # - 2026-10-09 08:00（補假的週五）：寫成「週一到週五，或上班日」會變 true
+  # - 2028-01-03 08:00（dim_date 沒有這天）：inner join 這列會不見；用 CASE 或 coalesce 把缺的日子當成不上班會變 false
+  # - 用 not is_weekend 代替 is_workday：2025-02-08、2026-10-09 兩列都會錯
+  # 日期、小時要用 at time zone 'Asia/Taipei'：寫 slot_hour::date 或直接 extract(hour from slot_hour)，在台北連線會過、
+  # 在 UTC 連線（PGTZ=UTC）才錯，所以這個 test 在兩種連線各跑一次。
+  - name: taipei_date_flags_and_rush_hour
+    model: mart_station_hourly_with_calendar
+    # 2026-12-10 Andrew「你改」：unit test 裡 B 會換成 given 的假資料，dbt_utils.star 查不到欄位就編譯失敗，所以要 override。
+    # expect 從 B 只比對 station_id，star 展開成 station_id 就夠；slot_hour 有沒有拿掉要看實際 build 出來的欄位，這個 test 不檢查。
+    overrides:
+      macros:
+        dbt_utils.star: station_id
+    given:
+      - input: ref('mart_station_hourly_youbike_merge')
+        rows:
+          - {station_id: "500101001", slot_hour: "2026-10-12 07:00:00+08"}
+          - {station_id: "500101001", slot_hour: "2026-10-12 09:00:00+08"}
+          - {station_id: "500101001", slot_hour: "2026-10-12 17:00:00+08"}
+          - {station_id: "500101001", slot_hour: "2026-10-12 19:00:00+08"}
+          - {station_id: "500101001", slot_hour: "2025-02-08 08:00:00+08"}
+          - {station_id: "500101001", slot_hour: "2026-10-09 08:00:00+08"}
+          - {station_id: "500101001", slot_hour: "2028-01-03 08:00:00+08"}
+      - input: ref('dim_date')
+        rows:
+          - {local_date: "2026-10-12", weekday: 1, is_weekend: false, is_workday: true}
+          - {local_date: "2025-02-08", weekday: 6, is_weekend: true, is_workday: true}
+          - {local_date: "2026-10-09", weekday: 5, is_weekend: false, is_workday: false}
+    expect:
+      rows:
+        - {station_id: "500101001", local_date: "2026-10-12", local_hour: 7, weekday: 1, is_weekend: false, is_workday: true, is_rush_hour: true}
+        - {station_id: "500101001", local_date: "2026-10-12", local_hour: 9, weekday: 1, is_weekend: false, is_workday: true, is_rush_hour: false}
+        - {station_id: "500101001", local_date: "2026-10-12", local_hour: 17, weekday: 1, is_weekend: false, is_workday: true, is_rush_hour: true}
+        - {station_id: "500101001", local_date: "2026-10-12", local_hour: 19, weekday: 1, is_weekend: false, is_workday: true, is_rush_hour: false}
+        - {station_id: "500101001", local_date: "2025-02-08", local_hour: 8, weekday: 6, is_weekend: true, is_workday: true, is_rush_hour: true}
+        - {station_id: "500101001", local_date: "2026-10-09", local_hour: 8, weekday: 5, is_weekend: false, is_workday: false, is_rush_hour: false}
+        - {station_id: "500101001", local_date: "2028-01-03", local_hour: 8, weekday: null, is_weekend: null, is_workday: null, is_rush_hour: null}

@@ -1,0 +1,56 @@
+models:
+  - name: mart_station_hourly_with_calendar
+    description: "B（mart_station_hourly_youbike_merge）的每一列，加上台北日期、台北小時和日曆旗標。一列是一個站點的一個小時（station_id＋local_date＋local_hour；B 的 slot_hour 不留），列數跟 B 一樣；B 沒有的站點小時（沒配到氣象站、或那小時沒有天氣），這裡也沒有。日曆用台北日期 left join dim_date。沒寫說明的欄位跟 B 一樣。tag 是 calendar，平常的 build 不會跑。"
+    columns:
+      - name: station_id
+        data_type: text
+      - name: weather_station_id
+        data_type: text
+      - name: max_rent_bikes
+        data_type: integer
+      - name: min_rent_bikes
+        data_type: integer
+      - name: min_return_bikes
+        data_type: integer
+      - name: max_return_bikes
+        data_type: integer
+      - name: avg_rent_bikes
+        data_type: float
+      - name: avg_return_bikes
+        data_type: float
+      - name: observe_time
+        data_type: timestamptz
+      - name: temperature
+        data_type: float
+      - name: humidity
+        data_type: float
+      - name: wind_speed
+        data_type: float
+      - name: pressure
+        data_type: float
+      - name: rainfall_daily_cumulative
+        data_type: float
+      - name: rainfall_code
+        data_type: text
+      - name: youbike_last_ingested_at
+        data_type: timestamptz
+      - name: weather_ingested_at
+        data_type: timestamptz
+      - name: local_date
+        data_type: date
+        description: "slot_hour 換成台北時間（at time zone 'Asia/Taipei'）的日期，用來接 dim_date。例：台北 2026-10-12 07:00 是 UTC 10-11 23:00，這欄是 2026-10-12。"
+      - name: local_hour
+        data_type: integer
+        description: "slot_hour 換成台北時間的小時，0–23。"
+      - name: weekday
+        data_type: integer
+        description: "從 dim_date 來：ISO 星期，1 是週一、7 是週日。dim_date 沒有那天時是 NULL。"
+      - name: is_weekend
+        data_type: boolean
+        description: "從 dim_date 來：週六、週日是 true（補班的週六也是 true）。dim_date 沒有那天時是 NULL。"
+      - name: is_workday
+        data_type: boolean
+        description: "從 dim_date 來：不放假就是 true（補班的週六是 true，補假的平日是 false）。dim_date 沒有那天時是 NULL。"
+      - name: is_rush_hour
+        data_type: boolean
+        description: "上班日而且台北小時是 7、8、17、18 點（07:00–09:00、17:00–19:00，半開區間）。dim_date 沒有那天時：通勤時段是 NULL（不知道），其他時段是 false。"
