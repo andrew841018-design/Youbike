@@ -3,6 +3,8 @@ from config import get_env_variable
 import psycopg
 import csv
 import io
+from datetime import datetime as Datetime
+from zoneinfo import ZoneInfo
 from src.extract.office_calendar_model import Office_Calendar
 
 # 每年的行政機關辦公日曆 CSV 網址（data.gov.tw 資料集 14718 的檔案清單）；網址沒有規則可以從年份推出來，只能查表
@@ -25,20 +27,27 @@ def store_raw(body, year, conn):
         insert into calendar(year,sha_256,source_url,body) values (%s,%s,%s,%s)
         on conflict do nothing returning id
         """,(year,sha_256,calendar_url[year],body)).fetchone()
-    # 同一年、同一份內容（sha_256 一樣）已經存過：不重存，回傳 None（排程定期重抓，檔案沒變是常態，不能當錯誤）
+    # 同一年、同一份內容（sha_256 一樣）已經存過：不重存，查回原本那一列的 id（排程定期重抓，檔案沒變是常態，不能當錯誤）
     if row is None:
-        return None
-    id = row[0]
+        id = conn.execute("select id from calendar where year = %s and sha_256 = %s",(year,sha_256)).fetchone()[0]
+    else:
+        id = row[0]
     return id
 
 def ingest_calendar(year,dsn=None):
+    date = Datetime.fromisoformat(year)
+    date_taipei = date.astimezone(ZoneInfo("Asia/Taipei"))
+    year = date_taipei.year
     if dsn is None:
         dsn = get_env_variable("YOUBIKE_DATABASE_URL")
-    body = extract_calendar(year)
-    with psycopg.connect(dsn,autocommit = True) as conn:
-        raw_id = store_raw(body,year,conn)
-        # 同一版已經存過（raw_id 是 None），calendar_day 也已經是這一版，不用再解析
-        if raw_id is not None:
+    # 今年一定抓（calendar_url 沒有今年的話，extract_calendar 會 KeyError，DAG 紅燈）；明年 calendar_url 有才抓，網址還沒公布的月份就跳過
+    years = [year]
+    if year + 1 in calendar_url:
+        years.append(year + 1)
+    for y in years:
+        body = extract_calendar(y)
+        with psycopg.connect(dsn,autocommit = True) as conn:
+            raw_id = store_raw(body,y,conn)
             store_calendar_day(conn,raw_id)
 
 def store_calendar_day(conn, raw_id):
@@ -67,5 +76,5 @@ def store_calendar_day(conn, raw_id):
 
 if __name__ == "__main__":
     dsn = get_env_variable("YOUBIKE_TEST_DATABASE_URL")
-    ingest_calendar(2026,dsn)
-    ingest_calendar(2027,dsn)
+    # 傳台北 2026 年的時間：今年抓 2026，calendar_url 有 2027，所以 2027 也一起抓
+    ingest_calendar("2026-01-01 00:00:00+08:00",dsn)

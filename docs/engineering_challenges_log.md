@@ -405,6 +405,7 @@ except AttributeError as error:
 - 每個案例只改一個值：`dict(基準, 欄位=新值)` 複製一份再改，案例之間不互相污染（例子見主題 6 的 test_station_model_quantity）。
 - fixture 的 scope：沒寫是 function，每個測試重新做一次、測完就收；`scope="module"` 整個測試檔只做一次，所有測試共用，整個檔跑完才收（2026-11-27）。
 - fixture 寫在 test 的參數裡就會先執行，就算 test 沒用到它的回傳值（像 test_dsn，要的是它把資料庫換成測試庫）；只要準備步驟、不要值時，可以寫成 `@pytest.mark.usefixtures(...)`。`conftest.py` 裡的 fixture 不用 import，pytest 自動提供（2026-12-07）。
+- `monkeypatch.setitem(dict, key, 值)`：測試期間暫時改 dict 的一個 key。呼叫時先記原值，測試結束時倒著還原：原本沒有的 key 刪掉，原本有的改回原值；同一個 key 設兩次也回到最初，測試失敗也會還原。它改的是 dict 物件本身，從哪個模組拿到這個 dict 都一樣；直接寫 `dict[key] = 值` 不會還原。`setenv` 就是對 `os.environ` 做 setitem（2026-12-11）。
 
 ### 2026-10-14：pytest fixture 的設定、回傳值與 yield 清理
 
@@ -921,6 +922,99 @@ usefixtures    -> shop_test
 - 怎麼確保測試不會連到正式環境？（環境切換集中在一個 fixture；連線時檢查資料庫名稱，像 `tests/conftest.py` 第 18 行 `test_conn` 檢查是不是 youbike_test；產品從環境變數讀設定，測試才換得掉。）
 
 核對依據：2026-12-07 實跑。`pytest --fixtures` 用 Youbike/.venv；兩個例子在 scratchpad 單次執行。行號是當天 14:05 的 `test_youbike_extract.py`（只改過第 41、65 行 patch 的位置，行數沒變）、14:05 的 `youbike.py` 與 11/10 的 `conftest.py`。
+
+### 2026-12-11：`monkeypatch.setitem`：測試期間暫時改 dict 的一個 key（calendar_url 加 2099）
+
+（10/14 那則講 monkeypatch 什麼時候還原、`setenv` 改環境變數；09/26 那則與主題重點第 3 點講 `setattr` 要換在「產品查名字的那個模組」。這則講改 dict 用的 `setitem`。）
+
+#### 1. 問題
+
+`tests/unit/test_calendar_load.py` 第 25 行（在 `use_fake_calendar` 裡）用 `monkeypatch.setitem` 給 `office_calendar.calendar_url` 暫時加 2099 這個 key。它怎麼用？測完 calendar_url 會變回原樣嗎？
+
+#### 2. 語法和還原規則
+
+`monkeypatch.setitem(dic, key, value)`
+
+- `dic`：要改的 dict 物件本身，不是字串（`setattr` 可以寫成 `"模組.名字"` 的字串，`setitem` 沒有這種寫法）。第 25 行傳的是 `office_calendar.calendar_url`。
+- `key`：要改哪個 key。第 25 行是 `YEAR`（2099）。
+- `value`：測試期間這個 key 的值。第 25 行是一個不會被真的下載的假網址。
+- 呼叫時，pytest 先記下這個 key 原本的值（原本沒有這個 key，就記「原本沒有」），再寫入新值。
+- 測試結束時，monkeypatch 收尾，把記下的倒著一筆一筆還原：原本沒有的 key 刪掉，原本有的改回原值。測試失敗也一樣會還原。所以每個測試結束後，calendar_url 又只剩 2026、2027。
+- 同一個測試裡對同一個 key 設兩次也沒問題：還原時倒著做，最後回到第一次設之前的樣子。
+
+#### 3. 對到你的檔
+
+- `src/extract/office_calendar.py` 第 9–12 行的 `calendar_url` 只有 2026、2027 兩個 key。
+- 第 27 行 `store_raw` 用 `calendar_url[year]` 把網址存進 `source_url`。測試用 2099 年，沒有這個 key 就會 KeyError，所以要先加。
+- 第 15 行 `extract_calendar` 也讀 `calendar_url`，但測試第 28 行已經用 `setattr` 把 `extract_calendar` 換成假的，所以假網址不會真的被下載。
+- `use_fake_calendar`（第 23 行）是普通函式，不是 fixture：test 把自己拿到的 `monkeypatch` 傳進去，所以還原跟著那個 test，test 結束時還原。
+- 測試②（第 90 行 `test_new_version_replaces_old_days`）在第 92、94 行呼叫兩次（先 v1 再 v2），等於同一個 key 設兩次。照上面的規則，測完一樣回到只有 2026、2027；第 28 行的 `setattr` 換了兩次也一樣，測完換回原本的 `extract_calendar`。
+
+#### 4. 跟其他寫法的差別
+
+| 寫法 | 改的是什麼 | 測完 |
+|---|---|---|
+| `calendar_url[2099] = "..."`（直接改） | dict 的一個 key | 不還原：2099 一直留著，同一次 pytest 後面的測試都看得到 |
+| `monkeypatch.setitem(calendar_url, 2099, "...")` | dict 的一個 key | 還原（規則見第 2 點） |
+| `monkeypatch.setattr(office_calendar, "calendar_url", {2099: "..."})` | 模組上 `calendar_url` 這個名字，整個換成另一個 dict | 還原；但測試期間 2026、2027 都不見了 |
+| `monkeypatch.setenv("NAME", "值")` | 環境變數 | 還原；pytest 內部就是對 `os.environ` 做 setitem |
+
+- `setitem` 是直接改 dict 物件本身。所以不管 dict 是從 `office_calendar.calendar_url` 拿到，還是用 `from src.extract.office_calendar import calendar_url` 拿到，都是同一個物件，第 15、27 行都會看到改過的值。
+- `setattr` 不一樣：它換的是「名字」，所以要換在產品查名字的那個模組（主題重點第 3 點）。第 28 行換 `office_calendar.extract_calendar` 就是這個道理。
+
+#### 5. 範例（不同情境：簡訊方案的額度；只附程式碼）
+
+`notifier.py`：
+
+```python
+QUOTA = {"free": 1, "pro": 3}           # 方案 → 一次最多發幾封（像你的 calendar_url：年份 → 網址）
+
+
+def quota_of(plan):
+    return QUOTA[plan]                   # 呼叫時才查 key（像 store_raw 第 27 行）：沒有這個方案就 KeyError
+```
+
+`test_notifier.py`：
+
+```python
+import notifier
+
+
+def use_trial_plan(monkeypatch, quota):   # 普通函式，跟你的 use_fake_calendar 一樣，由 test 把 monkeypatch 傳進來
+    monkeypatch.setitem(notifier.QUOTA, "trial", quota)
+
+
+def test_new_key(monkeypatch):
+    use_trial_plan(monkeypatch, 2)        # 原本沒有 "trial"：測試期間多一個，測完刪掉
+    assert notifier.quota_of("trial") == 2
+
+
+def test_same_key_twice(monkeypatch):
+    use_trial_plan(monkeypatch, 2)
+    use_trial_plan(monkeypatch, 5)        # 同一個 key 再設一次：值變成 5；測完倒著還原，最後還是沒有 "trial"
+    assert notifier.quota_of("trial") == 5
+
+
+def test_existing_key(monkeypatch):
+    monkeypatch.setitem(notifier.QUOTA, "pro", 10)   # 原本就有的 key：測試期間是 10，測完改回 3
+    assert notifier.quota_of("pro") == 10
+
+
+def test_restored():
+    # 只為了示範還原才放最後面；正式測試不要依賴執行順序
+    assert "trial" not in notifier.QUOTA
+    assert notifier.QUOTA["pro"] == 3
+```
+
+- `test_same_key_twice` 對到你第 92、94 行的寫法。
+- `test_restored` 會過，是因為前面三個測試結束時，monkeypatch 已經把 `QUOTA` 還原了。
+
+#### 6. 面試會怎麼問
+
+- 測試要暫時改一個全域的設定 dict，怎麼做才不會影響其他測試？（用 `monkeypatch.setitem`，測完自動還原；不要直接賦值。）
+- `setattr` 和 `setitem` 差在哪？（`setattr` 換名字，要換在查名字的模組；`setitem` 改 dict 物件本身，不管從哪裡拿到這個 dict 都一樣。）
+
+核對依據：2026-12-11 讀了 Youbike/.venv 裝的 pytest 8.4.2 原始碼 `_pytest/monkeypatch.py`：`setitem`（第 291–295 行，先記原值再寫入）、`setenv`（第 329 行呼叫 `setitem`）、`undo`（第 398–408 行倒著還原，原本沒有就刪、原本有就改回），也對過 Context7 的 pytest 文件。範例在 scratchpad 用 Youbike/.venv 實跑過一次，另外跑過「測試失敗後也會還原」的情況（照 12-10 規則只附程式碼、不貼結果）。行號是 12-11 16:03 存檔的 `test_calendar_load.py` 與 `office_calendar.py`。
 
 ## 4. 受控時鐘
 
