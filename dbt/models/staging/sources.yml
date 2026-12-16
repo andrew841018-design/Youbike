@@ -31,6 +31,11 @@ sources:
           - name: ingested_at
 
   - name: weather
+    config:
+      loaded_at_field: weather_observation.ingested_at
+      freshness:
+        warn_after: { count: 90, period: minute }
+        error_after: { count: 3, period: hour }
     schema: public
     tables:
       - name: weather_observation
@@ -70,3 +75,20 @@ sources:
           - name: local_date
           - name: ingested_at
           - name: note
+  - name: run_status
+    schema: public
+    tables:
+      - name: run_status
+        columns:
+          - name: id
+          - name: dag_id
+          - name: run_id
+          - name: execution_date
+          - name: start_date
+          - name: end_date
+          - name: state
+          - name: try_number
+          - name: max_tries
+          - name: duration
+          - name: external_trigger
+          - name: run_type

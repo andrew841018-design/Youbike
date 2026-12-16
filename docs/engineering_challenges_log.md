@@ -1826,6 +1826,7 @@ DagRun state=failed
 - class 有寫的欄位，JSON 一定要有而且要對；JSON 多出來的直接忽略；清單裡只要有一站少了必填欄位，整份就失敗（2026-11-26）。
 - 要同時看好幾個欄位、或要看整份檔才判斷得出對錯的規則，用 `@model_validator(mode="after")`：拿到轉好型別的 `self`，合格一定要 `return self`；整份的規則（不重複、年份）要包一層整份的模型，預期的年份從外面傳進去（2026-12-08）。
 - alias 只在輸入的名字跟欄位名不一樣時才寫：外層模型（`Office_Calendar` 的 `year`、`days`）是自己的程式傳進去的，名字跟欄位一樣就不用寫；沒寫 alias，key 就要跟欄位名一模一樣（2026-12-08）。
+- 來源多加欄位，pydantic 不會報錯（多的直接忽略），要自己比：`match_schema_drift(origin, now, source, raw_id)` 把這份 raw 每一層實際出現的 key（`now`，是 Python dict，不是 JSON）跟基準（`origin`）逐層比，多的記 warning、帶來源和 raw 的 id；少了必要欄位仍由模型擋（2026-12-14）。
 
 ### 2026-11-09：Pydantic 和 model_validate 的關係：類別寫規則，model_validate 執行檢查；接收什麼、回傳什麼
 
@@ -3150,6 +3151,83 @@ if len(dates) != days_between:
 
 核對依據：2026-12-08 照 12/01 條直接改兩次（15:32、15:48 存檔），沒跑測試；上面的表是推出來的，沒有實跑。第 1、2 小節的表格和第 3 小節的行號已改成現在的存檔。本筆記不增加驗收完成數。
 
+### 2026-12-14：schema drift 比對（`match_schema_drift`）：這一份的 key 跟基準逐層比，多的記 warning
+
+**一句話：** 來源多加欄位時 pydantic 不會報錯（多的直接忽略），所以要自己比：把這份 raw 每一層實際出現的 key（`now`）跟事先寫好的基準（`origin`）逐層比，`now` 有、`origin` 沒有的就是新欄位，記一筆 warning，帶來源和 raw 的 id。
+
+問題（Andrew 12/14）：`now` 是什麼格式？JSON 嗎？這個 function 的目的是什麼、誰和誰比？`extra` 是每次 overwrite 嗎？
+
+#### 1. 在檔案的哪裡
+
+- `src/extract/schema_drift.py` 第 5–17 行 `match_schema_drift(origin,now,source,raw_id)`。Andrew 12/14 開了檔、取了函式名和 `origin`、`now`；助理寫完函式內容，加了 `source`、`raw_id`。
+- 任務 12 第 1 步（D43）第 2 點。三個入口（`youbike.py`、`weather.py`、`office_calendar.py`）怎麼收 `now`、基準放哪，是第 3 點，還沒做。
+
+#### 2. 目的：誰和誰比
+
+| | 是什麼 | 從哪來 |
+|---|---|---|
+| `origin`（基準） | 這個來源平常有哪些 key，每一層一組 | 事先寫好、固定，例如 YouBike 每站那 18 個 |
+| `now`（這一份） | 這份 raw 每一層實際出現了哪些 key | 入口每次從 raw 收 |
+
+- 只看「多的」：`now` 有、`origin` 沒有的才列。少了必要欄位不歸它管，來源模型本來就會丟 `ValidationError`。
+- 為什麼分層：天氣的 raw 一層包一層（站 → GeoInfo → Coordinates…），新 key 可能出現在任何一層；每層各比各的，才知道是哪一層多了什麼。YouBike、日曆只有一層。
+- 回傳每一層多出來的 key（排好序，log 和測試每次長一樣）；沒有多的層不列，回傳空的 dict 就是沒有新欄位。
+
+#### 3. `now` 是什麼格式：Python dict，不是 JSON
+
+- JSON 是 raw 表裡存的 body（bytes）。`json.loads(body)` 之後才變成 Python 的 list、dict，再從裡面把每一層的 key 收進 `now`。
+- `now`、`origin` 都是 `{層名: 那一層的 key}`。層名是自己取的字串，兩邊要用同一組名字，寫錯會 `KeyError`；值用 set 裝，日曆的 `reader.fieldnames` 是 list 也能直接傳，第 11 行會先轉成 set。
+
+```python
+from json import loads
+
+body = b'[{"id": "M1", "reading": 3.2, "meta": {"site": "N"}}, {"id": "M2", "reading": 1.0, "voltage": 220, "meta": {"site": "S"}}]'
+records = loads(body)                      # JSON bytes → Python list，每一列是 dict
+
+now = {"meter": set(), "meta": set()}      # 層名自己取，跟 origin 的一樣
+for r in records:
+    now["meter"] |= r.keys()               # 這一層出現過的 key 全部收進來
+    now["meta"] |= r["meta"].keys()        # 下一層另外收
+# now 的樣子：{"meter": {"id", "reading", "meta", "voltage"}, "meta": {"site"}}
+```
+
+#### 4. 走一次（假設 YouBike 哪天每站多了 bikeType）
+
+```python
+origin = {"station": {"sno", "sna"}}               # 基準（真的是那 18 個，這裡縮成 2 個）
+now    = {"station": {"sno", "sna", "bikeType"}}   # 這份 raw 實際出現的 key
+match_schema_drift(origin, now, "youbike", 123)    # 123 是這份 raw 的 raw_bytes.id
+
+# 進到函式裡：
+new_fields = {}                                    # 第 8 行：準備放「每層多了什麼」
+for col, values in now.items():                    # 第 9 行：一層一層看；這裡只有 "station"，values 是 {"sno", "sna", "bikeType"}
+    extra = set(values).difference(origin[col])    # 第 11 行：now 這層有、origin 這層沒有的 → {"bikeType"}
+    if extra:                                      # 第 12 行：這層有多的才記
+        new_fields[col] = sorted(extra)            # 第 13 行：new_fields 變成 {"station": ["bikeType"]}
+if new_fields:                                     # 第 14 行：只要有任何一層多了
+    logger.warning(...)                            # 第 16 行：記一筆 warning，帶 "youbike" 和 123
+return new_fields                                  # 第 17 行：交回給呼叫的人，測試可以拿來 assert
+```
+
+沒有多欄位時，`now` 和 `origin` 一樣，每一層的 `extra` 都是空的：不記 warning，回傳空的 dict。
+
+#### 5. `extra` 每一圈都會被蓋掉，不會掉資料
+
+`extra` 只是「這一層多了什麼」的暫存，第 11 行每圈重新算；同一圈裡第 13 行已經存進 `new_fields[col]`，`new_fields` 才是跨圈累積的那個。下一圈是讓 `extra` 這個名字指到新算出來的 set，存進 `new_fields` 的那份不會被改到。
+
+```python
+origin = {"station": {"sno"}, "meta": {"site"}}
+now    = {"station": {"sno", "bikeType"}, "meta": {"site", "rssi"}}
+
+# 第 1 圈 col="station"：extra = {"bikeType"}   → 第 13 行存進去：new_fields = {"station": ["bikeType"]}
+# 第 2 圈 col="meta"   ：extra 換成 {"rssi"}     → 第 13 行存進去：new_fields = {"station": ["bikeType"], "meta": ["rssi"]}
+# 某一層沒多的話：extra 換成空的 set()，第 12 行的 if 跳過，new_fields 不動
+```
+
+- **面試會問：** 上游多了一個欄位，你的 pipeline 會怎樣、你怎麼知道？→ 必要欄位由來源模型擋，少了就整份停；多的欄位照常載入，但跟基準比對、記 warning（schema drift），D46 再接通知。不直接設 `extra='forbid'`：官方多加一個用不到的欄位，整份就會失敗（見 11/26 那則）。
+
+核對依據：2026-12-14 照 12/01 條直接寫，函式沒跑測試，留到「幫我檢查」；上面的例子都沒有實跑，走一次的值是照程式推的。行號和變數名（`col`、`values`）是 12/14 17:30 的存檔。本筆記不增加驗收完成數。
+
 ## 7. dbt
 
 ### 主題重點
@@ -3729,7 +3807,7 @@ calendar 來源          ──→  dim_date  ───────────�
 - **intermediate：** 一個計算步驟一張。它還不是答案，但答案一定要先算它，例如「每站每小時平均可借車」。像 Excel 的小計工作表，帶業務意義，不是＋－×÷ 那種通用運算。
 - **mart：** 依分析問題和 grain 組出的最終表，給分析的人和 Metabase 直接讀。
 
-分辨看用途，不看來源數，兩個反例：`int_station_weather_mapping` 用到 YouBike 和氣象兩個來源，但它是零件，所以在 intermediate；Phase 6 的 `mart_daily_usage` 只用租借一個來源，但它是給人用的最終表，所以是 mart。
+分辨看用途，不看來源數，兩個反例：`int_station_weather_mapping` 用到 YouBike 和氣象兩個來源，但它是零件，所以在 intermediate；Phase 6 規劃過的 `mart_daily_usage` 只用租借一個來源，但它是給人用的最終表，所以是 mart（Phase 6 歷史租借 2026-12-13 拿掉，這裡只當例子）。
 
 #### 現在 mart 和 intermediate 一樣，為什麼還要 mart
 
@@ -3745,7 +3823,7 @@ calendar 來源          ──→  dim_date  ───────────�
 - **可借狀況：** avg／min／max 可借車、avg 可還位。
 - **不放 `sample_count`、`coverage`：** 2026-11-13 Andrew 定案拿掉。漏抓與站數變化看 `run_status`（例如 `inserted_count` 從 1,824 變 1,823），跨小時彙總直接從 staging 算。
 - **新鮮度：** 指官方的 `source_update_time` 落後 `slot_time` 多久，擷取每次都成功時，官方資料仍可能是舊的。要不要放進 mart 還待 Andrew 決定，規格 4.3 那列的「quality／freshness」也待同步。
-- **不放 `rental_count`：** snapshot 推不出借車次數。10:00 有 8 台、10:30 剩 5 台，可能是借走 3 台、借 6 還 3，或調度車載走 3 台，三種在 snapshot 裡長得一樣。借車次數要等 Phase 6 的租借資料。
+- **不放 `rental_count`：** snapshot 推不出借車次數。10:00 有 8 台、10:30 剩 5 台，可能是借走 3 台、借 6 還 3，或調度車載走 3 台，三種在 snapshot 裡長得一樣。借車次數要有租借紀錄才算得出來；Phase 6 歷史租借 2026-12-13 拿掉，本專案不算借車次數。
 
 技術細節：計數只能在做 GROUP BY 的那一層算。彙總成「一組一列」之後再數，每組永遠只剩 1 列。
 
