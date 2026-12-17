@@ -8,6 +8,8 @@
 
 整理說明（2026-12-04）：Andrew 要求把對話重點寫進筆記、去掉重複。12/03「watermark 已經是最新時」併進 11/17「incremental 怎麼運作」那則；12/04「view、table、incremental 怎麼選」併進 11/12「view 和 table 差在哪」那則，兩張比較表合成一張；放錯節的條目搬回對應的節（11/26 三則 Pydantic 到第 6 節、11/27 fixture scope 到第 3 節，`id`／`raw_id` 與 `ON CONFLICT` 兩則到新的第 10 節）。新概念能補進原本那則的就補（小標題標「12-04 補」），找不到對應的才開新的一則。
 
+整理說明（2026-12-17）：Andrew 要求寫入 quarantine.py 的筆記並統整。新增第 11 節「壞列隔離」；同一則裡的 Python 寫法（dict 收集、`.items()`、`join`）搬到第 2 節自成一則；第 6 節 11/26「少了必填欄位整份失敗」與 12/14 schema drift 兩處已不是現況，主題重點和各則開頭補上現況（12-17 補），原文保留當時紀錄；第 10 節主題重點補上和 quarantine 的關係。
+
 ## 目錄
 
 - 1. 環境設定與 import
@@ -20,6 +22,7 @@
 - 8. SQL：window function
 - 9. SQL：join 與時間對齊
 - 10. SQL：寫入、key 與版本
+- 11. 壞列隔離（quarantine）
 
 ## 1. 環境設定與 import
 
@@ -199,6 +202,7 @@ ModuleNotFoundError: No module named 'helper'
 - 同一個 `*` 有兩種位置：寫在 `def` 的參數（`def run_dbt(*extra)`）是「收」，把呼叫時多給的值收成 tuple；寫在清單裡（`[..., *extra]`）是「攤」，把 tuple 的每一項依序放進清單。
 - CSV 開頭的 BOM：Excel 或政府開放資料常存成 UTF-8 帶 BOM，用 `utf-8` 解碼時第一個欄名會多一個看不見的 `\ufeff`，用欄名找就對不上；改用 `utf-8-sig` 解碼（2026-12-04，任務 8 的日曆檔就是這樣）。
 - `datetime.date` 物件內建 `.year`、`.month`、`.day` 三個屬性和 `.isoweekday()` 方法（星期一是 1）；字串 `"20261010"` 沒有這些，要先轉成 `date` 才能用（2026-12-08，辦公日曆模型第 54 行）。
+- 用 dict 按某個鍵收集：迴圈裡「這個鍵第一次出現就先開空 list，再 append」；判斷寫在迴圈裡，每圈都看得到前面圈加進去的東西。之後 `for k, v in d.items()` 一次拿一對鍵和值，`v` 是前面 append 進去的整個 list；`"; ".join(list)` 的分隔字只放在元素之間，開頭結尾不會有（2026-12-17，`quarantine.py` 的 `errors_by_row`）。`join` 一定回傳 str，元素也都要是 str（數字先 `str()`）；對單一字串 join 會把它拆成一個一個字元，同一個鍵用 `=` 指定會蓋掉前面的值（12-17 補，見那則「踩到的錯」）。
 
 ### 2026-09-26：`*args`、`**kwargs` 與傳入參數的方式；`*` 在清單裡攤開
 
@@ -394,6 +398,92 @@ except AttributeError as error:
 第 4 行的意思：`local_date` 如果還是字串 `"20261010"`，就沒有 `.year`。第 54 行能寫 `day.local_date.year`，是因為第 9 行已經先把字串轉成了 `date`；這也是 model_validator 用 `mode="after"` 的原因（第 6 節 12/08 那則的第 4 小節）。
 
 核對依據：2026-12-08 在 Youbike/.venv（Python 3.9.6）實跑一次；行號是 `office_calendar_model.py` 12/08 13:47 的存檔。本筆記不增加驗收完成數。
+
+### 2026-12-17：用 dict 按鍵收集：先開空 list 再 append、`.items()` 一次拿一對、`join` 只放在中間
+
+**一句話：** `errors_of_row` 一開始是空的 `{}`，但判斷寫在 `for` 迴圈裡，迴圈每圈都往裡面加，所以下一圈判斷時可能已經有內容；最後 `.items()` 把每一列和它的整個錯誤 list 一對一對拿出來，用 `"; ".join(...)` 接成一句。
+
+問題（Andrew 12/17）：`errors_of_row` 預設是空的，中間沒任何修改，卻在下方做判斷，是為什麼？`errors_of_row.items()` 是什麼意思？`messages` 會抓到整個之前 append 的內容嗎？`"; "` 放在前面，不就變成以分號開頭？（12-17 補）`message_of_row` 和 `errors_of_row` 有什麼差異？`errors_of_row[row_index].append(f"{path}: {e['msg']}")` 是什麼？用 join 串接會變 str？不能在 `errors_of_row` 上 join、直接回傳它嗎？
+
+位置：`src/extract/quarantine.py` 的 `errors_by_row`（第 30–59 行，12/17 15:11 存檔）；它在整個 quarantine 流程裡的角色見第 11 節。
+
+#### `errors_of_row` 一開始是 `{}`，為什麼後面還要判斷（`errors_by_row` 第 51–54 行）
+
+第 52 行的判斷在 `for` 迴圈裡面，第 53、54 行每一圈都會改 `errors_of_row`，所以下一圈判斷時它可能已經有內容。第 52 行問的是「這一列是不是第一次出錯」：第一次 → 先開空 list；不是第一次 → 跳過 53 行，直接 append 到同一個 list。少了第 52 行，第二個錯誤進來時 53 行會把那一列重設成空 list，前面的錯誤就不見了。
+
+例：三個錯依序是第 5 列站號、第 5 列時間、第 8 列溫度 → 跑完是 `{5: [站號錯, 時間錯], 8: [溫度錯]}`。
+
+```python
+students = [("A班", "小明"), ("A班", "小華"), ("B班", "小美")]
+
+names_of_class = {}
+for class_name, name in students:
+    if class_name not in names_of_class:      # 這班第一次出現 → 先開空 list
+        names_of_class[class_name] = []
+    names_of_class[class_name].append(name)   # 這行每圈都會改 names_of_class
+```
+
+#### `.items()`：一次拿一對「鍵、值」（第 57 行）
+
+`for row_index, messages in errors_of_row.items():` 每圈拿一對，左邊是鍵（第幾列），右邊是值（這一列的錯誤 list）。`messages` 拿到的就是前面迴圈 append 進去的整個 list，全部都在，不是只有最後一個。比較：`for k in d` 只拿鍵，`for v in d.values()` 只拿值，`for k, v in d.items()` 兩個都拿。
+
+```python
+names_of_class = {"A班": ["小明", "小華"], "B班": ["小美"]}
+for class_name, names in names_of_class.items():   # 每圈：班名、那班的整份名單
+    line = "、".join(names)
+```
+
+#### `"; ".join(messages)`：分隔字只放在中間（第 58 行）
+
+寫法看起來像 `"; "` 在前面，意思是「用 `"; "` 當連接符號」：`["A"]` → `"A"`、`["A", "B"]` → `"A; B"`、`["A", "B", "C"]` → `"A; B; C"`，開頭和結尾都不會有分號。第 49 行組欄位路徑的 `".".join(field_path)` 一樣：`["ObsTime", "DateTime"]` → `"ObsTime.DateTime"`。
+
+#### `errors_of_row[row_index].append(f"{path}: {e['msg']}")` 拆開看（第 54 行，12-17 補）
+
+從右往左三塊：
+
+1. `e['msg']`：`e` 是第 34 行 `for e in error.errors():` 每圈拿到的一個錯誤，是 dict，大概是 `{"type": "missing", "loc": (5, "StationId"), "msg": "Field required", "input": ...}`；`loc` 拿去算 `row_index` 和 `path`，`msg` 是 pydantic 寫好的說明。
+2. `f"{path}: {e['msg']}"`：把欄位路徑和說明組成一句，例如 `"StationId: Field required"`。裡面用單引號 `'msg'`，因為外面的 f-string 已經用雙引號。
+3. `errors_of_row[row_index].append(...)`：用列號拿出這一列的 list（第 52–53 行保證已經開好），把這句加到最後。
+
+#### `errors_of_row` 和 `message_of_row`：值一個是 list、一個是字串（12-17 補）
+
+| | 鍵 | 值 | 例 |
+|---|---|---|---|
+| `errors_of_row`（收集時） | 第幾列 | list，每個錯一格 | `{5: ["StationId: Field required", "ObsTime.DateTime: ..."]}` |
+| 回傳時 | 第幾列 | 字串，同一列接成一句 | `{5: "StationId: Field required; ObsTime.DateTime: ..."}` |
+
+收集時用 list，因為錯誤一個一個進來、同一列可能好幾次；回傳時用字串，因為 quarantine 一列只存一筆，`error_message` 是 `text`。
+
+原本（14:49 存檔）另外開一個 `message_of_row` 裝字串版；Andrew 問「不能在 `errors_of_row` 上 join、直接回傳它嗎」：可以。三種寫法結果一樣：
+
+| 寫法 | 怎麼做 | 取捨 |
+|---|---|---|
+| ① 另開 `message_of_row` | 迴圈跑完，`.items()` 把每個 list join 好放進新的 dict | 多 3 行，名字直接說明「每列一句訊息」 |
+| ② 在 `errors_of_row` 上 join | 迴圈跑完，`errors_of_row[row_index] = "; ".join(messages)` 原地換掉值 | 少一個變數；同一個名字前面裝 list、後面裝字串 |
+| ③ 不用 list | 收集時就接字串：第一個錯直接放，之後 `舊的 + "; " + 新的` | 一路都是字串；`"; "` 要自己判斷何時加 |
+
+邊跑 `.items()` 邊改**已經存在的鍵的值**是安全的；迴圈裡新增或刪除鍵才會丟 `RuntimeError`。現行（15:11 存檔）是 ②：第 56–59 行。
+
+#### `join` 一定回傳 str，元素都要是 str（12-17 補）
+
+`"; ".join([...])` 不管幾個元素都回傳 str：一個是 `"A"`、空 list 是 `""`。list 裡只要有一個不是 str 就丟 `TypeError`（`"; ".join(["A", 5])`）。第 48 行 `field_path.append(str(col))` 先轉 str，就是因為 `loc` 裡可能有數字（陣列位置 `0`），不轉的話第 49 行的 `".".join(field_path)` 會錯。
+
+#### 踩到的錯：在迴圈裡對單一字串 join（12-17 補）
+
+改成 ② 的過程中，第 54 行一度寫成 `errors_of_row[row_index] = "; ".join(f"{path}: {e['msg']}")`，有兩個錯：
+
+- `join` 收的是「一串東西」，給它一個字串，它會把字串當成一個一個字元，變成 `"t; :;  ; F; i; e; l; d; ..."`。
+- 用 `=` 指定，同一列的第二個錯會蓋掉第一個，list 也白開了。
+
+12/17 15:10 實跑：第 1 列少 `sid` 和 `t` 兩個欄位，回傳 `{1: 't; :;  ; F; i; e; l; d;  ; r; e; q; u; i; r; e; d'}`，`sid` 那個錯不見了。修法：第 54 行改回 `append`，迴圈跑完再對每一列的 list join（寫法 ②）；修完同一個例子回傳 `{1: 'sid: Field required; t: Field required'}`。測試只看哪幾列進 quarantine、不看訊息內容，所以 27 個相關測試在改錯的版本也會過，這個錯是靠直接呼叫 `errors_by_row` 看出來的。
+
+```python
+words = ["站號錯", "時間錯"]
+"; ".join(words)        # 給 list：接成 "站號錯; 時間錯"
+"; ".join("站號錯")      # 給單一字串：拆成字元，"站; 號; 錯"
+```
+
+核對依據：`quarantine.py`（12/17 14:49:33 存檔；12-17 補的小節照 15:11:15 存檔）。範例行為已用 `/usr/bin/python3` 實跑核對：`"; ".join(["A"])` 是 `A`、兩個元素是 `A; B`；收集 dict 的結果是 `{5: ['x', 'y'], 8: ['z']}`，`.items()` 是 `[(5, ['x', 'y']), (8, ['z'])]`；改錯與修好的 `errors_by_row` 輸出照上面「踩到的錯」12/17 15:10 實跑。本筆記不增加驗收完成數。
 
 ## 3. pytest：fixture、收尾與 HTTP 失敗測試
 
@@ -1823,10 +1913,10 @@ DagRun state=failed
 - 現況：2026-11-09 已接進產品（`check_json` 移除，`load_youbike` 入口整批驗）；2026-11-10 起屬性改用資料庫名字。下面 11/09 的範例保留當時的 API 名字寫法。
 - 氣象回應的值全是字串：型別寫什麼，pydantic 就轉成什麼；`-99`、`X` 這類記號不是數字，要在轉換之前先換成 `None`，記號另外存一欄（2026-11-26）。
 - 多層 JSON：`AliasPath` 每一格往下走一層，字串在 dict 找鍵、數字在 list 拿位置（從 0 算）；座標照位置拿 WGS84，再用 `coordinate_name: Literal["WGS84"]` 比對名稱，順序一換就擋下（2026-11-26）。
-- class 有寫的欄位，JSON 一定要有而且要對；JSON 多出來的直接忽略；清單裡只要有一站少了必填欄位，整份就失敗（2026-11-26）。
+- class 有寫的欄位，JSON 一定要有而且要對；JSON 多出來的直接忽略；清單裡只要有一站少了必填欄位，整份就失敗（2026-11-26）。12-17 補：天氣與 YouBike 改成逐列隔離，`Weather_Response.stations` 改成 `List[Any]` 只收原文，每站由 `partition_rows` 驗；一站壞了只有那站進 quarantine，壞列超過 1% 才整批擋（見第 11 節）。
 - 要同時看好幾個欄位、或要看整份檔才判斷得出對錯的規則，用 `@model_validator(mode="after")`：拿到轉好型別的 `self`，合格一定要 `return self`；整份的規則（不重複、年份）要包一層整份的模型，預期的年份從外面傳進去（2026-12-08）。
 - alias 只在輸入的名字跟欄位名不一樣時才寫：外層模型（`Office_Calendar` 的 `year`、`days`）是自己的程式傳進去的，名字跟欄位一樣就不用寫；沒寫 alias，key 就要跟欄位名一模一樣（2026-12-08）。
-- 來源多加欄位，pydantic 不會報錯（多的直接忽略），要自己比：`match_schema_drift(origin, now, source, raw_id)` 把這份 raw 每一層實際出現的 key（`now`，是 Python dict，不是 JSON）跟基準（`origin`）逐層比，多的記 warning、帶來源和 raw 的 id；少了必要欄位仍由模型擋（2026-12-14）。
+- 來源多加欄位，pydantic 不會報錯（多的直接忽略），要自己比：`match_schema_drift(origin, now, source, raw_id)` 把這份 raw 每一層實際出現的 key（`now`，是 Python dict，不是 JSON）跟基準（`origin`）逐層比，多的記 warning、帶來源和 raw 的 id；少了必要欄位仍由模型擋（2026-12-14）。12-17 補：同日 Andrew 評估後整段拿掉（code 與 HTML），`schema_drift.py` 已不存在；下面 12/14 那則只留當時紀錄。
 
 ### 2026-11-09：Pydantic 和 model_validate 的關係：類別寫規則，model_validate 執行檢查；接收什麼、回傳什麼
 
@@ -2817,6 +2907,8 @@ class Weather_Station(BaseModel):
 
 **一句話：** class 有寫的欄位，JSON 一定要有而且要對；JSON 多出來的欄位直接忽略。清單裡只要有一站少了必填欄位，整份就失敗。
 
+> 12-17 補：這是 11/26 當時的行為。任務 12 加了 quarantine 之後，`weather_model.py` 的 `Weather_Response.stations` 改成 `List[Any]`（只收原文），每站改由 `Weather_Stations` 在 `partition_rows` 驗：一站少了必填欄位只有那站進 quarantine，壞列超過 1% 才整批擋（見第 11 節）。「多的忽略」不變。
+
 問題（Andrew 11/26）：`List[Weather_Station]` 這一步，是必須完全符合 `Weather_Station` 的格式嗎？JSON 的欄位看起來比這個 class 多很多。
 
 #### 1. 在檔案的哪裡
@@ -3154,6 +3246,8 @@ if len(dates) != days_between:
 ### 2026-12-14：schema drift 比對（`match_schema_drift`）：這一份的 key 跟基準逐層比，多的記 warning
 
 **一句話：** 來源多加欄位時 pydantic 不會報錯（多的直接忽略），所以要自己比：把這份 raw 每一層實際出現的 key（`now`）跟事先寫好的基準（`origin`）逐層比，`now` 有、`origin` 沒有的就是新欄位，記一筆 warning，帶來源和 raw 的 id。
+
+> 12-17 補：同日（12/14）Andrew 評估後拿掉：會影響資料的改變模型已經擋下、raw 全留，警告只寫進 Airflow task log 沒人看得到，對專案目的沒用。code（`src/extract/schema_drift.py`）與 HTML 都刪了，本則只留當時紀錄。
 
 問題（Andrew 12/14）：`now` 是什麼格式？JSON 嗎？這個 function 的目的是什麼、誰和誰比？`extra` 是每次 overwrite 嗎？
 
@@ -6177,6 +6271,7 @@ C0A002                         [==================>  start 08:35，end null（�
 - `source_version` 用原檔內容的 sha256，不用 `raw_id`：`raw_id` 是這筆在這個資料庫裡的編號，換資料庫、重建就會變；sha256 只跟內容有關，同一份檔到哪裡都一樣，還能跟官方原檔核對。`raw_id` 留著當接回 raw 的鑰匙、判斷誰比較新（見 12/08 source_version 那則）。
 - 標準化表裡的 `raw_id` 回答「來自哪一份檔」，一份檔的每一列都帶同一個值，不能 unique；一天一列的鍵是 `local_date`，`unique` 測試放它。`calendar.id` 在 raw 表是唯一的，抄到 `calendar_day` 就會重複，是一對多（見 12/08 raw_id 那則）。
 - 同一個名字只代表一個意思：`calendar_day` 的「是否放假」叫 `is_day_off`（週末也是 true），不要跟「是不是國定假日」混用；改名時一處一處看它指哪個意思，不能全部取代。後來 `dim_date` 乾脆拿掉 `is_holiday`、`holiday_name`：這個專案的計算只看放不放假（`is_workday`），週末的國定假日跟一般週末的騎乘幾乎一樣（見 12/08 is_day_off 那則第 7 小節）。
+- 寫入前先用跟 DB 唯一鍵一樣的鍵（天氣的 `observation_key`：站號＋觀測時間）找同一批裡的重複：不擋的話，第二列撞到 `ON CONFLICT` 會被 `WHERE` 默默跳過；擋下來兩列都進 quarantine。整批仍包在一個交易裡，但每列再包一個 savepoint，DB 擋下單列只退那一列（2026-12-17，見第 11 節）。
 
 ### 2026-11-26：`id`、`raw_id` 和「站號＋觀測時間」：誰回答哪一列、誰回答來自哪一份；一對多
 
@@ -6677,3 +6772,58 @@ Andrew 接著問：週末和國定假日不是一樣嗎？以這個專案來說 
 - 規格的 `dim_date` 欄位清單和 D29 驗收改成「weekday／weekend／workday 分開」。
 
 核對依據：測試庫 `calendar_day`（2026-12-08 18:08 載入，唯讀查詢 2026 年：放假 120 天、週末 104 天、平日放假 16 天、有備註 22 天、放假而且有備註 22 天、其中週末 6 天、上班日有備註 0 天）、`sql/practice/calendar.sql`（12/08 19:00:09 存檔）、`src/extract/office_calendar.py`（19:00:15）、`dbt/models/marts/dim_date.sql`（18:54:10）、`dbt/models/staging/stg_calendar_day.sql`（18:49:17）、`dbt/models/staging/sources.yml`（18:31:57）、`dbt/models/marts/dim_date_unit_tests.yml`（17:15:01）、12/07 第 2 步決定②④。
+
+## 11. 壞列隔離（quarantine）
+
+### 主題重點
+
+- `src/extract/quarantine.py` 把「一份資料裡有幾列壞掉」分成三關處理：第一關 pydantic 整份驗，壞列照錯誤位置挑出去；第二關同一個鍵出現超過一次的列全部挑出去；第三關寫 DB 時每列一個 savepoint，被 DB 擋下的只回滾那一列。壞列超過 1% 整批擋，沒超過就寫進 `ops.quarantine_records`。
+- 判斷重複的鍵由呼叫端傳進去（天氣用 `observation_key`、YouBike 用站號），`quarantine.py` 本身不知道各來源的重複怎麼算。鍵的寫法是 canonical key：先正規化（時間轉 UTC），再組成能代表「同一件事」的值。
+- 同一列的多個錯誤先用 dict 收在同一個 list，再接成一句，因為 quarantine 一列只存一筆；dict 收集、`.items()`、`join` 的語法見第 2 節 12/17 那則。
+- 和其他節的關係：鍵跟 DB 的唯一鍵一致（第 10 節「站號＋觀測時間」與 `ON CONFLICT`）；第三關的 savepoint 是第 10 節 12/08「整份包在一個交易裡」的延伸：外層交易仍保證全有或全無，savepoint 讓單列失敗只退那一列。
+
+### 2026-12-17：`quarantine.py` 怎麼運作：三關、`observation_key`（判斷同一筆觀測的鍵）
+
+問題（Andrew 12/17）：解釋 `observation_key`；看起來本質是做 time transform？
+
+#### 三關在哪裡、做什麼
+
+| 關 | 位置（12/17 15:11 存檔） | 做什麼 | 壞列訊息 |
+|---|---|---|---|
+| 第一關 | `partition_rows` 第 67–91 行 | 整份驗；失敗時用 `errors_by_row` 照「第幾列」分組，壞列放進 bad，剩下的好列再驗一次拿 model | 欄位路徑＋pydantic 的訊息，例如 `ObsTime.DateTime: ...` |
+| 第二關 | `partition_rows` 第 93–104 行 | 每列算一次鍵，`Counter` 數出現次數；超過 1 次的那幾列全部放進 bad（不知道哪一列才對） | `duplicate key: <鍵>` |
+| 第三關 | `insert_each` 第 149–161 行 | 每列包一個 `with conn.transaction()`（外層已有交易時就是 savepoint）；DB 擋下的錯（CHECK、型別、`\u0000`、孤立 surrogate）只回滾那一列 | DB 的錯誤訊息 |
+
+前兩關之後 `check_bad_ratio` 先檢查一次比例；第三關之後 `finish_quarantine` 再檢查一次，超過就丟錯，外層交易還沒 commit，整批一起回滾；沒超過才把壞列寫進 quarantine。整份格式壞掉（錯誤位置不是某一列，例如不是陣列）時 `errors_by_row` 回傳 `None`，第 74 行直接 `raise`，整批擋。
+
+#### `observation_key`：判斷「同一筆觀測」的鍵（`src/extract/weather.py` 第 19–24 行）
+
+- 只做兩件事：第 22 行把觀測時間轉成 UTC（正規化），第 24 行把「站號＋觀測時間」拼成字串（組出這筆觀測的身份）。數重複的是 `partition_rows` 第二關，不是它。
+- 這組鍵和 DB 的唯一鍵一樣：`weather.py` 的 `ON CONFLICT (station_id, observe_time)`。不先在 Python 擋，同一批裡重複的兩列會各 upsert 一次，第二列的 `publish_time` 一樣，`WHERE excluded.publish_time > ...` 不成立，會被默默跳過，留下哪一列沒有依據。先擋的話兩列都進 quarantine，這站這次不寫。
+- 為什麼要轉 UTC：因為鍵選了字串（重複時錯誤訊息直接印出這個鍵，字串好讀）。同一刻寫成 `+08:00` 和 `Z`，`isoformat()` 印出來不一樣，就數不出重複；先轉 UTC 才會一樣。如果鍵改用 tuple `(station_id, observe_time)`，不轉也行：兩個有時區的 datetime 比較的是同一刻，`==` 和 hash 都相同。
+- 本質不是時間轉換，而是「定義什麼算同一筆」；轉 UTC 只是讓同一刻寫出來的字一定相同。DE 常見說法是 canonical key（business key／natural key）：先正規化（時間轉 UTC、文字去空白或轉小寫、數字統一精度），再組成鍵，用來去重或對帳。
+
+```python
+from datetime import datetime, timezone
+from collections import Counter
+
+orders = [
+    ("A01", datetime.fromisoformat("2026-12-17T14:00:00+08:00")),
+    ("A01", datetime.fromisoformat("2026-12-17T06:00:00+00:00")),  # 同一刻，不同寫法
+]
+
+keys_raw = []
+for shop_id, order_time in orders:
+    keys_raw.append(f"{shop_id} {order_time.isoformat()}")       # 兩個字串不同，數不出重複
+
+keys_utc = []
+for shop_id, order_time in orders:
+    order_time_utc = order_time.astimezone(timezone.utc)
+    keys_utc.append(f"{shop_id} {order_time_utc.isoformat()}")   # 兩個字串相同，Counter 數到 2
+```
+
+#### dict 收集錯誤、`.items()`、`join`（`errors_by_row` 第 51–58 行）
+
+同一列的錯誤先收在同一個 list，最後每列接成一句，因為 quarantine 一列只存一筆。語法細節（`errors_of_row` 為什麼一開始是 `{}` 還要判斷、`.items()` 拿到什麼、`join` 的分號放哪）見第 2 節 12/17 那則。
+
+核對依據：`src/extract/quarantine.py`（12/17 15:11:15 存檔）、`src/extract/weather.py`（12/16 20:08:57）。範例行為已用 `/usr/bin/python3` 實跑核對：兩個同一刻、不同時區的 datetime `==` 與 hash 相同、`isoformat()` 不同、轉 UTC 後相同。三關的程式還沒跑測試（留到「幫我檢查」）。本筆記不增加驗收完成數。
