@@ -1,0 +1,19 @@
+models:
+  - name: stg_calendar_day
+    description: "Staging model for calendar day data"
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: raw_id
+        data_type: integer
+      - name: local_date
+        data_type: date
+      - name: is_day_off
+        data_type: boolean
+      - name: ingested_at
+        data_type: timestamptz
+      - name: note
+        data_type: text
+      - name: source_version
+        data_type: text
