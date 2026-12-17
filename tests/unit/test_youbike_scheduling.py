@@ -106,9 +106,9 @@ def test_two_youbike_workers_enter_at_same_time(controlled_raw_http_server,test_
 def test_existing_raw_replays_without_http(existing_raw,controlled_raw_http_server,monkeypatch):
     loaded_batch_ids = []
     load_youbike = youbike_module.load_youbike
-    def recording_load_youbike(batch_id, run_id=None):
+    def recording_load_youbike(batch_id):
         loaded_batch_ids.append(batch_id)
-        return load_youbike(batch_id, run_id)
+        return load_youbike(batch_id)
     monkeypatch.setattr(youbike_module, "load_youbike", recording_load_youbike)
 
     youbike_module.extract_youbike(url=controlled_raw_http_server["url"],slot_time=existing_raw["slot_time"].isoformat())
