@@ -1,0 +1,41 @@
+models:
+  - name: stg_weather_observation
+    description: "Staging model for weather observation data"
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: raw_id
+        data_type: integer
+      - name: station_id
+        data_type: text
+      - name: latitude
+        data_type: float
+      - name: longitude
+        data_type: float
+      - name: publish_time
+        data_type: timestamptz
+      - name: observe_time
+        data_type: timestamptz
+      - name: temperature
+        data_type: float
+      - name: temperature_code
+        data_type: text
+      - name: humidity
+        data_type: float
+      - name: humidity_code
+        data_type: text
+      - name: wind_speed
+        data_type: float
+      - name: wind_speed_code
+        data_type: text
+      - name: pressure
+        data_type: float
+      - name: pressure_code
+        data_type: text
+      - name: rainfall_daily_cumulative
+        data_type: float
+      - name: rainfall_code
+        data_type: text
+      - name: ingested_at
+        data_type: timestamptz
