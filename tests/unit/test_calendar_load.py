@@ -23,6 +23,29 @@ CALENDAR_V2 = (
     "20990103,六,2,\n"
 ).encode("utf-8")
 
+# 欄位契約（D43）用的檔：都從 CALENDAR_V1 改一個地方，模擬官方改格式
+# 備註改名：表頭的「備註」換成「說明」（備註拿掉 default=None 之後才會擋）
+CALENDAR_NOTE_RENAMED = (
+    "西元日期,星期,是否放假,說明\n"
+    "20990101,四,2,開國紀念日\n"
+    "20990102,五,0,\n"
+    "20990103,六,2,\n"
+).encode("utf-8")
+# 拿掉是否放假：表頭和每一列都少這一欄
+CALENDAR_NO_DAY_OFF = (
+    "西元日期,星期,備註\n"
+    "20990101,四,開國紀念日\n"
+    "20990102,五,\n"
+    "20990103,六,\n"
+).encode("utf-8")
+# 日期改格式：欄名都沒變，8 位數字改成有斜線的寫法
+CALENDAR_SLASH_DATE = (
+    "西元日期,星期,是否放假,備註\n"
+    "2099/01/01,四,2,開國紀念日\n"
+    "2099/01/02,五,0,\n"
+    "2099/01/03,六,2,\n"
+).encode("utf-8")
+
 def use_fake_calendar(monkeypatch, body):
     # 給 calendar_url 暫時加 2099：store_raw 會把網址存進 source_url，沒有這筆會 KeyError（這個網址不會真的被打）
     monkeypatch.setitem(office_calendar.calendar_url, YEAR, "https://example.invalid/2099.csv")
@@ -105,3 +128,13 @@ def test_new_version_replaces_old_days(test_conn, monkeypatch, clean_year):
         (date(YEAR, 1, 2), new_id, True, "調整放假"),  # 改的那天：變成放假，備註跟著換
         (date(YEAR, 1, 3), new_id, True, None),
     ]
+
+@pytest.mark.parametrize("body", [CALENDAR_NOTE_RENAMED, CALENDAR_NO_DAY_OFF, CALENDAR_SLASH_DATE],
+                         ids=["note_renamed", "no_day_off", "slash_date"])
+def test_format_change_stops_whole_file(test_conn, monkeypatch, clean_year, body):
+    use_fake_calendar(monkeypatch, body)
+    # pydantic 的 ValidationError 是 ValueError 的子類別
+    with pytest.raises(ValueError):
+        office_calendar.ingest_calendar(RUN_TIME)
+    assert len(calendar_ids(test_conn)) == 1  # 原始檔已經 commit，還在
+    assert calendar_day_ids(test_conn) == []  # 整份停：一天都沒寫

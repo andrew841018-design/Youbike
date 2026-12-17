@@ -32,7 +32,7 @@ class Office_Calendar_Day(BaseModel):
     local_date: Annotated[date, BeforeValidator(parse_yyyymmdd)] = Field(alias="西元日期", description="台北當地日期")
     weekday: Literal["一","二","三","四","五","六","日"] = Field(alias="星期", description="只拿來核對，不存進表")
     is_day_off: Annotated[bool, BeforeValidator(parse_day_off)] = Field(alias="是否放假", description="政府行政機關放假（2）")
-    note: Annotated[Optional[str], BeforeValidator(blank_to_none)] = Field(default=None, alias="備註", description="官方備註，例：國慶日、補假")
+    note: Annotated[Optional[str], BeforeValidator(blank_to_none)] = Field(alias="備註", description="官方備註，例：國慶日、補假")
 
     @model_validator(mode="after")
     def weekday_matches_date(self):
