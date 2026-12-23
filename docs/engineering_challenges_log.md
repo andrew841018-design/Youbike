@@ -203,6 +203,9 @@ ModuleNotFoundError: No module named 'helper'
 - CSV 開頭的 BOM：Excel 或政府開放資料常存成 UTF-8 帶 BOM，用 `utf-8` 解碼時第一個欄名會多一個看不見的 `\ufeff`，用欄名找就對不上；改用 `utf-8-sig` 解碼（2026-12-04，任務 8 的日曆檔就是這樣）。
 - `datetime.date` 物件內建 `.year`、`.month`、`.day` 三個屬性和 `.isoweekday()` 方法（星期一是 1）；字串 `"20261010"` 沒有這些，要先轉成 `date` 才能用（2026-12-08，辦公日曆模型第 54 行）。
 - 用 dict 按某個鍵收集：迴圈裡「這個鍵第一次出現就先開空 list，再 append」；判斷寫在迴圈裡，每圈都看得到前面圈加進去的東西。之後 `for k, v in d.items()` 一次拿一對鍵和值，`v` 是前面 append 進去的整個 list；`"; ".join(list)` 的分隔字只放在元素之間，開頭結尾不會有（2026-12-17，`quarantine.py` 的 `errors_by_row`）。`join` 一定回傳 str，元素也都要是 str（數字先 `str()`）；對單一字串 join 會把它拆成一個一個字元，同一個鍵用 `=` 指定會蓋掉前面的值（12-17 補，見那則「踩到的錯」）。
+- list 的位置從 0 數：`rows[0]` 是第一個、`rows[1]` 是第二個。對 dict 用 `in`／`not in` 查的是 key，不看 value；要查 value 得寫 `in d.values()`（2026-12-17，`quarantine.py` 的 `partition_rows`，見第 11 節「`partition_rows` 的 `rows`」那則）。
+- 函式可以當參數傳：傳的時候不加 `()`，交出去的是函式本身，接的那邊加 `()` 才執行；同一段程式換傳不同函式就能共用（2026-12-17，`partition_rows` 的 `validate`、`key`，見第 11 節同一則）。
+- `zip(a, b, c)` 把幾個 list 照位置一對一配成 tuple（第 i 個配第 i 個），照最短的停，有一個空的就 0 圈；吐的是 tuple 不是 dict，兩個 list 才能 `dict(zip(a, b))`（2026-12-17，`partition_rows` 第 100 行，見第 11 節同一則）。
 
 ### 2026-09-26：`*args`、`**kwargs` 與傳入參數的方式；`*` 在清單裡攤開
 
@@ -6781,6 +6784,8 @@ Andrew 接著問：週末和國定假日不是一樣嗎？以這個專案來說 
 - 判斷重複的鍵由呼叫端傳進去（天氣用 `observation_key`、YouBike 用站號），`quarantine.py` 本身不知道各來源的重複怎麼算。鍵的寫法是 canonical key：先正規化（時間轉 UTC），再組成能代表「同一件事」的值。
 - 同一列的多個錯誤先用 dict 收在同一個 list，再接成一句，因為 quarantine 一列只存一筆；dict 收集、`.items()`、`join` 的語法見第 2 節 12/17 那則。
 - 和其他節的關係：鍵跟 DB 的唯一鍵一致（第 10 節「站號＋觀測時間」與 `ON CONFLICT`）；第三關的 savepoint 是第 10 節 12/08「整份包在一個交易裡」的延伸：外層交易仍保證全有或全無，savepoint 讓單列失敗只退那一列。
+- 第三關怎麼寫一列由呼叫端決定：YouBike 在 `load_youbike` 裡定義巢狀函式 `insert_response`，不加 `()` 交給 `insert_each`，在那裡叫 `insert_one`，同一個函式；交進去的是 `parse_station` 轉好的 tuple，不是 model。傳錯成 model 不會當場報錯，會變成每列 `DataError` 進 `bad`、最後比例超標整批失敗（12/18 那則）。
+- `row_index` 是原文 JSON 陣列的位置：第一關驗整份 `rows` 時就從錯誤的 `loc[0]` 定好，分開後靠 `valid_index` 換回原文位置，一路跟著那一站走、不重算。raw 一份只有一列（整份原文是一個 `bytea` 值），找壞站先用 `artifact_id` 找到那一列，再取陣列第 `row_index` 個；表的列沒有固定順序，但一個值裡面的順序是固定的。通常直接看 quarantine 的 `source_row` 就夠（12/18 第二則）。
 
 ### 2026-12-17：`quarantine.py` 怎麼運作：三關、`observation_key`（判斷同一筆觀測的鍵）
 
@@ -6827,3 +6832,498 @@ for shop_id, order_time in orders:
 同一列的錯誤先收在同一個 list，最後每列接成一句，因為 quarantine 一列只存一筆。語法細節（`errors_of_row` 為什麼一開始是 `{}` 還要判斷、`.items()` 拿到什麼、`join` 的分號放哪）見第 2 節 12/17 那則。
 
 核對依據：`src/extract/quarantine.py`（12/17 15:11:15 存檔）、`src/extract/weather.py`（12/16 20:08:57）。範例行為已用 `/usr/bin/python3` 實跑核對：兩個同一刻、不同時區的 datetime `==` 與 hash 相同、`isoformat()` 不同、轉 UTC 後相同。三關的程式還沒跑測試（留到「幫我檢查」）。本筆記不增加驗收完成數。
+
+### 2026-12-17：`partition_rows` 的 `rows` 是什麼；`rows[1]` 是第幾站；dict 的 `not in` 查 key
+
+問題（Andrew 12/17）：`partition_rows` 裡面的 `rows` 是？`rows[1]` 就是第一站嗎？會吐出第一站的 JSON body？`for row_index in range(len(rows)): if row_index not in invalid: valid_index.append(row_index)` 是什麼意思？為什麼可以在 dict 用 `not in`？（12-17 補）`valid_index` 和 `valid_rows` 不能放在同一個 dict 嗎？`validate` 是啥？它回傳的東西是哪裡定義的？所以 `models` 是 `YoubikeStations` 還是 `Weather_Stations`？`models` 就是定義好的 model 物件的集合？`if len(valid_rows) == 0: models = []` 為什麼要這樣寫？給 `models = []` 時 for 會跳過，那 zip 呢？`zip(valid_index, models, keys)` 在幹嘛？zip 的用途就是把指定欄位 1-1 對應、拋出類似 dict 的東西？
+
+位置：`src/extract/quarantine.py` 的 `partition_rows`（第 61–104 行，12/17 15:11 存檔）。
+
+#### `rows`：還沒驗的原始資料，一站一個 dict
+
+`rows` 是一個 list，每個元素是一站的 dict，就是官方 JSON 解開後的樣子，還沒驗。兩個呼叫端給的來源不同：
+
+| 呼叫端 | `rows` 從哪來 | 每個元素 |
+|---|---|---|
+| `src/extract/youbike.py` 第 27、34 行 | `rows = loads(body)`：把 raw_bytes 的 body（JSON 文字）解開 | 一個 YouBike 站點的 dict（`sno`、`sna`…） |
+| `src/extract/weather.py` 第 32、35 行 | `rows = r.stations`：外層 `Weather_Response` 只驗外殼，`stations` 型別是 `List[Any]`（`weather_model.py` 第 37 行） | 一個氣象站的 dict |
+
+在 `partition_rows` 裡 `rows` 有兩個用途：
+
+- 拿去驗：第 68 行 `validate(rows)` 把整個 list 交給 TypeAdapter，驗過的結果是 `models`。`rows[i]` 是原始 dict（例如數字可能還是字串），`models[i]` 是驗過、轉好型別的 model。
+- 壞列存原文：第 76、98 行 `rows[row_index]` 照位置取回那一列的原始 dict，放進 `bad`，所以 quarantine 存的是官方原本給的內容，不是 model。
+
+#### `rows[1]` 是第二站，拿到的是 dict 不是 JSON 文字
+
+- list 從 0 數：`rows[0]` 是第一站，`rows[1]` 是第二站。
+- 三個東西不要混：`body` 是整份回應的 JSON 文字（所有站都在裡面，存在 raw_bytes）；`rows` 是 `loads(body)` 解開後的 list；`rows[1]` 是 list 的第二個元素，一個 dict，可以直接 `rows[1]["sna"]` 取欄位。
+- 存進 quarantine 時才再把這個 dict 轉回 JSON 文字。
+
+```python
+from json import loads
+
+body = '[{"sno": "500101001", "sna": "捷運科技大樓站"}, {"sno": "500101002", "sna": "復興南路二段273號前"}]'
+
+rows = loads(body)      # 文字解開成 list，每站一個 dict
+first = rows[0]         # 第一站的 dict
+second = rows[1]        # 第二站的 dict
+name = rows[1]["sna"]   # dict 直接用欄位名取值；body 是文字，不能這樣取
+```
+
+#### `valid_index` 那段迴圈（第 78–81 行）：挑出好列的位置
+
+```python
+for row_index in range(len(rows)):     # 5 列的話 row_index 依序是 0,1,2,3,4
+    if row_index not in invalid:       # 這個位置不是壞列
+        valid_index.append(row_index)  # 記成好列
+```
+
+- `invalid` 是 `errors_by_row(error)` 回傳的 dict（第 74 行）：key 是壞列的位置，value 是那一列的錯誤訊息，例如 `{1: "price: ...", 3: "sna: Field required"}`。
+- 對 dict 用 `in`／`not in` 查的是 key，不看 value。`row_index not in invalid` 就是「這個位置不是 `invalid` 的 key」＝這一列沒出錯。
+- 5 列、第 1 和第 3 列壞掉時，跑完 `valid_index` 是 `[0, 2, 4]`；接著第 84–86 行照這些位置取出好列，再驗一次拿 model（整份驗失敗時拿不到任何結果）。
+
+```python
+missing = {1: "沒寫名字", 3: "沒交"}   # key 是座號，value 是原因
+
+has_1 = 1 in missing                    # True：1 是 key
+has_2 = 2 in missing                    # False：2 不是 key
+by_value = "沒交" in missing             # False：in 不看 value
+in_values = "沒交" in missing.values()   # True：要查 value 得寫 .values()
+
+passed = []
+for seat in range(5):
+    if seat not in missing:
+        passed.append(seat)             # 跑完是 [0, 2, 4]
+```
+
+#### `valid_index` 和 `valid_rows` 能不能放進同一個 dict（12-17 補）
+
+可以，寫成 `{位置: 原始列}`，兩種都能跑。現在拆成兩個 list，是因為後面要的形狀不一樣：
+
+- `validate` 只收 list（TypeAdapter 宣告的是 `List[...]`，第 89 行 `validate(valid_rows)`）：放進 dict 也要先 `list(valid.values())` 拆出來。
+- 第二關第 100 行 `zip(valid_index, models, keys)` 靠「第 i 個位置對第 i 個 model」：dict 會保留放進去的順序（Python 3.7 起），改成 `zip(valid.keys(), ...)` 也對得上。
+- 全部通過那條路（第 69 行）現在只寫 `valid_index = list(range(len(rows)))`，直接拿 `rows` 驗、不組 `valid_rows`；改成 dict 的話這條路也得把每列放進 dict，多複製一份。
+
+所以合成 dict 只是把兩個 list 包在一起，用的時候還是要拆，行數不會少。在意的是「跑兩次迴圈」的話，比較省事的是合成一個迴圈、同時 append 兩個 list：
+
+```python
+# 對應第 78–86 行：一個迴圈同時記位置和原始列
+valid_index = []
+valid_rows = []
+for row_index in range(len(rows)):
+    if row_index not in invalid:
+        valid_index.append(row_index)       # 好列的位置，第二關 zip 用
+        valid_rows.append(rows[row_index])  # 好列的原文，拿去再驗一次
+```
+
+```python
+# 一個 dict 的寫法：key 是位置、value 是原始列
+valid = {}
+for row_index in range(len(rows)):
+    if row_index not in invalid:
+        valid[row_index] = rows[row_index]
+
+models = validate(list(valid.values()))              # validate 要 list，先拆出 value
+for row_index, model in zip(valid.keys(), models):   # 第二關用 key 對 model
+    ...
+```
+
+12/17 只是問答，`quarantine.py` 沒有改；要改會動到第 69、78–91、100 行。
+
+#### `validate` 是參數：呼叫端把「驗證函式本身」傳進來（12-17 補）
+
+`def partition_rows(rows, validate, key):`（第 61 行）的 `validate` 是參數，兩個呼叫端傳不同的函式：
+
+| 呼叫端 | 傳進來的 `validate` |
+|---|---|
+| `youbike.py` 第 34 行 | `YoubikeStations.validate_python` |
+| `weather.py` 第 35 行 | `Weather_Stations.validate_python` |
+
+- YouBike 呼叫時，第 68 行 `validate(rows)` 就等於 `YoubikeStations.validate_python(rows)`：驗過回傳 model 的 list，有列不合格丟 `ValidationError`。
+- 傳的時候沒加 `()`：交出去的是「函式本身」，還沒執行；`partition_rows` 裡寫 `validate(rows)` 加上括號才執行。
+- 這樣 `quarantine.py` 不用知道是哪個來源，YouBike 和天氣共用同一段。`key` 參數是同一招（`station_key`、`observation_key`）。
+
+```python
+def check_age(people):
+    for person in people:
+        if person["age"] < 0:
+            raise ValueError("age < 0")
+    return people
+
+def check_name(people):
+    for person in people:
+        if person["name"] == "":
+            raise ValueError("empty name")
+    return people
+
+def run(rows, validate):                # validate 是參數，不知道會收到哪個函式
+    return validate(rows)               # 加 () 才執行；對應 quarantine.py 第 68 行
+
+people = [{"name": "A", "age": 3}]
+run(people, check_age)                  # 傳函式本身、沒加 ()；對應 youbike.py 第 34 行
+run(people, check_name)                 # 換一個函式，run 不用改；對應 weather.py 第 35 行
+```
+
+#### `validate` 回傳的東西在哪裡定義（12-17 補）
+
+`validate_python` 是 pydantic 內建的方法，不是專案寫的；它的規則是「TypeAdapter 括號裡寫什麼型別，驗過就回傳那個型別」。所以回傳的形狀分兩層定義：
+
+| | YouBike | 天氣 | 決定什麼 |
+|---|---|---|---|
+| 外層 | `youbike_model.py` 第 34 行 `TypeAdapter(Annotated[List[YoubikeStation], ...])` | `weather_model.py` 第 32 行 `TypeAdapter(Annotated[List[Weather_Station], ...])` | 回傳一個 list，每個元素是那個 model，至少 1 個 |
+| 內層 | `youbike_model.py` 第 20 行 `class YoubikeStation(BaseModel)` | `weather_model.py` 第 12 行 `class Weather_Station(BaseModel)` | 每個元素有哪些欄位、型別 |
+
+所以 `partition_rows` 裡的 `models[i]` 是一個 `YoubikeStation`（或 `Weather_Station`），用 `.欄位` 取值，例如 `youbike.py` 第 30 行 `station_key` 的 `station.station_id`。TypeAdapter 的其他細節見第 6 節。
+
+`models` 是什麼（12-17 補）：
+
+- `models` 是驗完的結果：一個 list，裝的是已經驗過、轉好型別的 model 物件（YouBike 是 `YoubikeStation`，天氣是 `Weather_Station`）。
+- 它不是 `YoubikeStations`／`Weather_Stations`。名字差一個 s：複數的是驗證器（TypeAdapter，`youbike_model.py` 第 34 行），單數的是 model 類別（第 20 行），`models` 是用驗證器驗出來的單數物件組成的 list。
+- 只裝驗過的列：全部通過時是所有列（第 68 行）；有壞列時是剔掉壞列後再驗一次的結果（第 89 行）。所以 `models[i]` 不一定對到 `rows[i]`，要用 `valid_index[i]` 才知道它原本是第幾列，這就是第 100 行要把 `valid_index` 和 `models` 一起 zip 的原因。
+- 這裡的「集合」是 list，不是 Python 的 `set`：有順序，可以用 `models[0]` 取第一個。
+
+| 名字 | 是什麼 |
+|---|---|
+| `YoubikeStations`（複數） | 驗證器（TypeAdapter），驗一整批 |
+| `YoubikeStation`（單數） | model 類別，規定一站有哪些欄位 |
+| `models` | `validate(rows)` 回傳的 list，每個元素是一個 `YoubikeStation` 物件 |
+
+```python
+from typing import List
+from pydantic import BaseModel, TypeAdapter
+
+class Book(BaseModel):            # 內層：每個元素有哪些欄位；對應 youbike_model.py 第 20 行
+    title: str
+    price: int
+
+Books = TypeAdapter(List[Book])   # 外層：回傳「Book 的 list」；對應 youbike_model.py 第 34 行
+OneBook = TypeAdapter(Book)       # 括號換成單一 Book，回傳就是一個 Book，不是 list
+
+books = Books.validate_python([{"title": "A", "price": "100"}])
+first = books[0]                  # Book 物件，不是 dict
+price = first.price               # 用 .欄位 取值，已轉成 int
+```
+
+#### `if len(valid_rows) == 0: models = []`：全部壞掉時不呼叫驗證器（12-17 補）
+
+- TypeAdapter 宣告時加了 `Field(min_length=1)`（`youbike_model.py` 第 34 行、`weather_model.py` 第 32 行），空 list 會丟 `ValidationError`（`too_short`）。
+- 每一列都壞時 `valid_rows` 是空的；不擋的話第 89 行 `validate([])` 直接丟錯，`partition_rows` 在這裡中斷，後面的 `check_bad_ratio` 沒機會跑。
+- 整批一樣會失敗，差別在寫進 `run_status.error_code` 的訊息：沒擋是 `List should have at least 1 item`，看起來像空批次、看不出哪列壞；有擋的話第二關跑空迴圈，`good=[]`、`bad` 是全部壞列，接著 `check_bad_ratio`（第 26 行）丟出 `5/5 rows bad, over 1%; row 0: ...; row 1: ...`，看得出哪幾列、壞在哪。
+- 所以這兩行是讓「全部壞掉」照一般壞列的流程走，最後由 `check_bad_ratio` 用講得清楚的訊息擋下整批。
+
+```python
+from typing import List
+from typing_extensions import Annotated
+from pydantic import BaseModel, Field, TypeAdapter
+
+class Book(BaseModel):
+    title: str
+
+Books = TypeAdapter(Annotated[List[Book], Field(min_length=1)])   # 至少 1 本；對應 youbike_model.py 第 34 行
+
+valid_rows = []                          # 每一列都壞，挑完剩空的
+if len(valid_rows) == 0:
+    models = []                          # 不呼叫驗證器，直接給空 list，讓後面照常跑
+else:
+    models = Books.validate_python(valid_rows)
+
+# 拿掉上面的 if，直接 Books.validate_python([]) 會丟 ValidationError（too_short）
+```
+
+#### `zip(valid_index, models, keys)`：三個 list 照位置配成一組（12-17 補）
+
+第 100 行每一圈拿出同一列的三樣東西：
+
+| 第 i 圈拿到的 | 是什麼 | 迴圈裡拿來做什麼 |
+|---|---|---|
+| `row_index` | 這列在原始 `rows` 的位置 | 重複時用 `rows[row_index]` 取回原文放進 `bad`；沒重複時連同 model 放進 `good` |
+| `model` | 這列驗過的 model 物件 | 沒重複就放進 `good` |
+| `model_key` | 這列的鍵（站號，或站號＋觀測時間） | 查 `key_count`，超過 1 次就算重複 |
+
+- 三個 list 的第 i 個講的是同一列：`models` 照 `valid_index` 的順序驗出來（第 84–89 行），`keys` 照 `models` 的順序算（第 95–96 行），所以 zip 一配剛好對齊，不用自己寫 `models[i]`、`keys[i]`、`valid_index[i]`。
+- zip 照最短的那個 list 停：只要有一個是空的就 0 圈。全部壞掉時 `valid_index`、`models`、`keys` 都是 `[]`，迴圈本體一次都不跑，`good` 還是 `[]`，`bad` 是第一關放進去的全部壞列。
+- zip 吐出來的是 tuple，不是 dict：每圈是 `(0, "站A", "S1")` 這樣一組，靠位置不靠 key；`for row_index, model, model_key in ...` 是把 tuple 拆成三個變數。要 dict 可以 `dict(zip(a, b))`，但只適用兩個 list（第一個當 key、第二個當 value），第 100 行有三個，所以用 tuple 拆。
+
+```python
+from collections import Counter
+
+valid_index = [0, 2, 4]               # 原始位置
+models = ["站A", "站B", "站A2"]       # 驗過的 model（這裡用字串代替）
+keys = ["S1", "S2", "S1"]             # 第 0 列和第 4 列都是 S1
+key_count = Counter(keys)             # {"S1": 2, "S2": 1}
+
+good = []
+bad = []
+for row_index, model, model_key in zip(valid_index, models, keys):
+    # 第 1 圈 (0, "站A", "S1")；第 2 圈 (2, "站B", "S2")；第 3 圈 (4, "站A2", "S1")
+    if key_count[model_key] > 1:
+        bad.append((row_index, f"duplicate key: {model_key}"))   # 第 0、4 列
+    else:
+        good.append((row_index, model))                          # 第 2 列
+
+# 不用 zip 的寫法，效果一樣，只是要自己用 i 去三個 list 取
+for i in range(len(models)):
+    row_index = valid_index[i]
+    model = models[i]
+    model_key = keys[i]
+
+# zip 照最短的停、吐 tuple；兩個 list 才能直接變 dict
+nothing = list(zip([0, 2, 4], [], []))          # 有一個空的就 0 組
+shorter = list(zip([0, 2, 4], ["a", "b"]))      # 只配到 (0, "a")、(2, "b")
+lookup = dict(zip(valid_index, keys))           # {0: "S1", 2: "S2", 4: "S1"}
+```
+
+核對依據：`src/extract/quarantine.py`（12/17 15:11:15 存檔）、`src/extract/youbike.py`（20:02:49）、`src/extract/weather.py`（20:08:57）、`src/extract/weather_model.py` 第 37 行。範例行為已用 `/usr/bin/python3` 實跑核對：`body` 是 str、`loads(body)` 是 list、`rows[1]` 是 dict；`1 in {1: …, 3: …}` 是 True、`2 in` 是 False、`"a" in d` 查 value 是 False、`in d.values()` 是 True；迴圈結果 `[0, 2, 4]`。12-17 補的小節：`youbike_model.py` 第 20、34 行、`weather_model.py` 第 12、32 行（12/17 讀取）；範例已用 Youbike/.venv 的 Python 實跑核對：`List[Book]` 的 TypeAdapter 回傳 list、元素是 `Book`、`price` 由 `"100"` 轉成 int 100；`TypeAdapter(Book)` 回傳 `Book`；dict 照放進去的順序，`keys()` 是 `[0, 2, 4]`；函式不加 `()` 可以當參數傳、在裡面加 `()` 執行；`Field(min_length=1)` 的 TypeAdapter 驗 `[]` 報 `too_short`；`zip([0, 2, 4], [], [])` 是 0 組、`zip([0, 2, 4], ["a", "b"])` 是 2 組、`dict(zip([0, 2, 4], ["S1", "S2", "S1"]))` 是 `{0: 'S1', 2: 'S2', 4: 'S1'}`。`check_bad_ratio` 訊息格式依 `quarantine.py` 第 26 行（12/17 讀取）。本筆記不增加驗收完成數。
+
+### 2026-12-18：`insert_response` 怎麼被呼叫：巢狀函式、函式當參數傳、`parse_station` 先跑；`validate` 回傳的實際資料
+
+問題（Andrew 12/18）：我呼叫 `insert_response()`，`load_youbike` 底下是直接進到 `insert_response` 嗎？第 61 行放入 `insert_response`，在 `insert_each` 裡它就是 `insert_one`，那使用 `insert_one` 的時候是直接進入 `insert_response`？`models = validate(valid_rows)` 丟出來的是檢查過的 model 欄位、被包成 dict 嗎？（想看實際資料）`insert_response` 的參數要先經過 `parse_station` 才能展開，單獨使用 `insert_response` 不會有問題嗎？從外部直接呼叫 `insert_response` 呢？`station_detail` 丟進去的如果是 model 會怎樣？
+
+位置：`src/extract/youbike.py` 的 `load_youbike`（第 18–63 行，12/16 20:02 存檔）、`src/extract/quarantine.py` 的 `insert_each`（第 149–161 行，12/17 16:43 存檔）、`src/extract/youbike_model.py`（第 20–34 行，12/16 20:06 存檔）。
+
+#### 執行順序：第 51 行只是「定義」，真正執行在 `insert_each` 裡
+
+| 步驟 | 位置 | 發生什麼 |
+|---|---|---|
+| 1 | `youbike.py` 第 34 行 | `partition_rows` 驗完，`good` 是 `[(row_index, YoubikeStation 物件), ...]` |
+| 2 | 第 38–39 行 | for 每一站，先 `station_detail = parse_station(station)`：物件轉成 10 個值的 tuple |
+| 3 | 第 40–49 行 | DB 已經有這站（重播）：內容、batch 都相同就跳過，不同就整批丟錯 |
+| 4 | 第 50 行 | `to_insert.append((i, station_detail))`：放進去的是轉好的 tuple |
+| 5 | 第 51–59 行 | `def insert_response(station_detail):` 只建出函式，INSERT 一行都沒跑 |
+| 6 | 第 61 行 | `insert_each(conn, to_insert, insert_response, rows, bad)`：`insert_response` 沒加 `()`，把函式本身交出去 |
+| 7 | `quarantine.py` 第 152 行 | `for row_index, model in good:`：這裡的 `good` 就是 `to_insert`，`model` 是第 4 步的 tuple |
+| 8 | 第 154–155 行 | 每站一個 `with conn.transaction()`（savepoint），裡面 `insert_one(model)`：這時才真的跑第 52–59 行的 INSERT，每站一次 |
+| 9 | 第 156–159 行 | DB 擋下（`DB_ROW_ERRORS`）的只回滾那一列，加進 `bad`；其餘 `inserted += 1` |
+
+#### `insert_one` 就是 `insert_response`：同一個函式，兩個名字
+
+- 第 61 行傳進去之後，`insert_each` 的參數 `insert_one` 和 `insert_response` 指向同一個函式物件，沒有複製、也沒有包一層。
+- 所以 `quarantine.py` 第 155 行 `insert_one(model)` 會直接跑進 `insert_response` 的內容，效果等於 `insert_response(model)`。
+- 值的對應：`insert_each` 的 `model` → `insert_response` 的參數 `station_detail`。`batch_id`、`slot_time`、`conn` 不是參數，是借用 `load_youbike` 當下的值（巢狀函式看得到外層的變數）。
+- 這和 12/17 那則「`validate` 是參數」是同一招：`quarantine.py` 不知道是哪個來源，呼叫端把「怎麼寫一列」的函式交給它。
+
+```python
+def shout(word):            # 對到 insert_response
+    print(word.upper())
+
+say = shout                 # 對到第 61 行把函式交給 insert_one：只是多一個名字
+same = say is shout         # True：同一個函式物件
+say("hello")                # 對到 quarantine.py 第 155 行：直接跑 shout 的內容
+```
+
+#### `parse_station` 在哪裡先跑：`insert_each` 裡叫 `model`，裝的卻是 tuple
+
+- `insert_response` 從來沒有被「單獨」使用：它唯一的呼叫點是 `insert_each` 第 155 行，傳進去的是 `to_insert` 的第二項。`to_insert` 在第 50 行組的時候，第 39 行的 `parse_station` 已經跑完。
+- `insert_each` 的變數名叫 `model`，是因為 `quarantine.py` 共用給 YouBike 和天氣，它不管裡面是什麼，只是原樣交給 `insert_one`。YouBike 傳的實際上是 `parse_station` 的 tuple，不是 pydantic model。要傳什麼，由呼叫端（第 50 行）決定。
+- 第 59 行的 `*station_detail` 把 tuple 展開成 10 個值，前面接 `batch_id`、後面接 `slot_time`，剛好 12 個，對上 12 個 `%s`。
+
+#### 從外面直接呼叫 `insert_response`：拿不到
+
+- `insert_response` 寫在 `load_youbike` 裡面（第 51 行），是 `load_youbike` 的區域變數：每次跑到第 51 行才建出來，`load_youbike` 結束就不見。
+- `from src.extract.youbike import insert_response` → `ImportError`（模組最外層沒有這個名字）；在 `youbike.py` 裡、`load_youbike` 外面寫 `insert_response(...)` → `NameError`。
+- 就算拿得到也不能用：它要的 `conn`、`batch_id`、`slot_time` 都借自 `load_youbike`，離開就沒有。
+- 想在外面單獨呼叫（例如測試直接測它），要搬到最外層、把 `conn`、`batch_id`、`slot_time` 改成參數，第 61 行交給 `insert_each` 的方式也要跟著改（例如再包一層只收一個參數的函式）。要不要這樣改由 Andrew 決定；12/18 只是問答，程式沒有改。
+
+```python
+def outer():                 # 對到 load_youbike
+    tag = "X"
+    def inner(n):            # 對到 insert_response：只存在 outer 裡
+        print(tag, n)        # 借用 outer 的 tag，像 insert_response 借用 batch_id、slot_time
+    inner(1)                 # 在 outer 裡可以呼叫
+
+outer()
+inner(1)                     # 在外面：NameError: name 'inner' is not defined
+```
+
+#### 如果 `station_detail` 收到的是沒經過 `parse_station` 的 model：不會當場報錯，最後整批失敗
+
+假設 `to_insert` 放的是 `YoubikeStation` 物件而不是 tuple（現行程式不會這樣），12/18 實跑（session 臨時表 `LIKE response INCLUDING ALL`，跑完 rollback）的結果是一連串：
+
+1. pydantic 物件用 `*` 展開，拿到的是 10 個「(欄位名, 值)」pair，例如 `('station_id', '1')`，不是 10 個值。
+2. 數量剛好對上：`batch_id` ＋ 10 個 pair ＋ `slot_time` ＝ 12 個，配 12 個 `%s`，不會因為「數量不對」先擋下。
+3. psycopg 把每個 pair 當成 PostgreSQL 的 record 送出。文字欄位不報錯，`station_id` 會變成 `"(station_id,1)"` 這種字串。
+4. 到第一個數字欄位 `latitude` 才出錯：`InvalidTextRepresentation: invalid input syntax for type double precision: "(latitude,1.0)"`。
+5. `InvalidTextRepresentation` 是 `DataError` 的子類別，`quarantine.py` 第 10 行 `DB_ROW_ERRORS` 包含 `DataError`，所以第 156 行接住，這一列被當成壞列加進 `bad`，`continue`。
+6. 每一站都一樣失敗，壞列 100%，超過 `BAD_RATIO_LIMIT = 0.01`（第 7 行），第 62 行 `finish_quarantine` 裡的 `check_bad_ratio` 丟錯，外層交易還沒 commit，整批回滾。
+
+重點：傳錯東西看起來會像「每一站資料都壞了」的資料品質問題，不像程式寫錯。真的遇到時，從 `bad` 的錯誤訊息裡出現 `"(latitude,1.0)"` 這種「欄位名包在值裡」的字樣認出來。
+
+#### `validate(valid_rows)` 回傳的實際資料：list 裡是 `YoubikeStation` 物件，不是 dict
+
+`validate` 是 `youbike.py` 第 34 行傳進來的 `YoubikeStations.validate_python`（`youbike_model.py` 第 34 行，`TypeAdapter(List[YoubikeStation])`），所以 `quarantine.py` 第 69、91 行的 `models` 是 list，每個元素是一個 `YoubikeStation` 物件。
+
+12/18 從 DB 最新一批 raw（slot_time 2026-12-18 13:00 台北）取前 2 站實跑，第 1 站前後對照：
+
+驗證前（`valid_rows[0]`，dict，官網原樣，18 個欄位）：
+
+```
+{'sno': '500101001', 'sna': 'YouBike2.0_捷運科技大樓站', 'sarea': '大安區', 'mday': '2026-12-18 12:58:02',
+ 'ar': '復興南路二段235號前', 'sareaen': 'Daan Dist.', 'snaen': 'YouBike2.0_MRT Technology Bldg. Sta.',
+ 'aren': 'No.235， Sec. 2， Fuxing S. Rd.', 'act': '1', 'srcUpdateTime': '2026-12-18 12:58:52',
+ 'updateTime': '2026-12-18 12:58:52', 'infoTime': '2026-12-18 12:58:02', 'infoDate': '2026-12-18',
+ 'Quantity': 28, 'available_rent_bikes': 16, 'latitude': 25.02605, 'longitude': 121.5436, 'available_return_bikes': 11}
+```
+
+驗證後（`models[0]`，`YoubikeStation` 物件，10 個欄位）：
+
+```
+YoubikeStation(station_id='500101001', station_name='YouBike2.0_捷運科技大樓站', station_area='大安區',
+               latitude=25.02605, longitude=121.5436, quantity=28, available_rent_bikes=16,
+               available_return_bikes=11, station_active='1',
+               source_update_time=datetime.datetime(2026, 12, 18, 4, 58, 52, tzinfo=datetime.timezone.utc))
+```
+
+| | 驗證前 `valid_rows[i]` | 驗證後 `models[i]` |
+|---|---|---|
+| 型別 | dict | `YoubikeStation` 物件（印出來是 `YoubikeStation(...)`，不是 `{...}`） |
+| 欄位數 | 18 | 10：`mday`、`ar`、`sareaen`、`snaen`、`aren`、`updateTime`、`infoTime`、`infoDate` 沒寫在 model 裡，丟掉 |
+| 欄位名 | 來源名：`sno`、`sna`、`Quantity`、`act`、`srcUpdateTime` | model 名（`youbike_model.py` 第 22–31 行的 alias）：`station_id`、`station_name`、`quantity`、`station_active`、`source_update_time` |
+| 時間 | 台北時間字串 `'2026-12-18 12:58:52'` | UTC 的 `datetime(2026, 12, 18, 4, 58, 52)`（第 31 行 `taipei_to_utc`，12:58 減 8 小時） |
+| 取值 | `row["sno"]` | `model.station_id`；寫 `model["station_id"]` 會 `TypeError` |
+| 要 dict | 本來就是 | `model.model_dump()`（鍵是 model 名，時間仍是 datetime）；現行程式沒用到 |
+
+所以後面一律用「點」取值：`station_key` 的 `station.station_id`（第 31 行）、`parse_station` 的 `station.station_name`（第 15 行）。`parse_station` 再把這 10 個屬性照 INSERT 欄位順序排成 tuple，才交給 `insert_response`。
+
+#### `validate_python(body)` 出來的是一個 list、每個包含所有欄位？三處要修正（12-18 補）
+
+問題（Andrew 12/18）：所以我 `validate_python(body)` 出來的會是一個 list，每個 list 包含所有欄位資訊對嗎？
+
+大方向對（出來是 list、一站一個），但三處要修正：
+
+| 說法 | 實際 | 依據 |
+|---|---|---|
+| 傳 `body` | 傳的是 `rows`。`body` 是整份 JSON 文字，要先 `rows = loads(body)` 解開成 list of dict，再交給驗證 | `youbike.py` 第 27 行 `loads`、第 34 行 `partition_rows(rows, YoubikeStations.validate_python, ...)` |
+| 直接 `validate_python(body)` | 文字不是 list，丟 `ValidationError`（`list_type`）；想直接吃文字要用 `validate_json(body)`，結果和先 `loads` 再 `validate_python` 一樣，現行程式沒用 | TypeAdapter 宣告的是 `List[...]`（`youbike_model.py` 第 34 行） |
+| 「每個 list」 | 外層只有一個 list，每個元素是一站的 `YoubikeStation` 物件 | 同上 |
+| 「包含所有欄位」 | 只留 model 寫的 10 個欄位，官網 18 個裡另外 8 個丟掉；欄位改成 model 名（`sno` → `station_id`），時間轉 UTC | `youbike_model.py` 第 22–31 行；上一小節的實際資料 |
+
+```python
+from json import loads
+from typing import List
+from pydantic import BaseModel, Field, TypeAdapter
+
+class Book(BaseModel):                       # 對到 YoubikeStation：只寫 1 個欄位
+    book_id: str = Field(alias="bid")
+
+Books = TypeAdapter(List[Book])              # 對到 YoubikeStations
+
+body = '[{"bid": "A1", "note": "x"}, {"bid": "A2", "note": "y"}]'   # 對到 raw_bytes 的 body：文字
+
+rows = loads(body)                           # 第 27 行：先解開成 list of dict
+models = Books.validate_python(rows)         # 第 34 行：一個 list，2 個 Book，各只剩 book_id
+same = Books.validate_json(body)             # 直接吃文字要用 validate_json
+# Books.validate_python(body)                # 把文字當 list 驗：ValidationError（list_type）
+```
+
+核對依據：`src/extract/youbike.py`（12/16 20:02:49 存檔）、`src/extract/quarantine.py`（12/17 16:43:46）、`src/extract/youbike_model.py`（12/16 20:06:34），12/18 讀取。實跑（Youbike/.venv 的 Python，scratchpad 一次性腳本）：唯讀連線讀正式庫最新 raw_bytes 一批，取前 2 站驗證，印出上面兩段資料；`*YoubikeStation 物件` 展開成 12 個值、前兩個是 `('station_id', '1')`；用 session 臨時表 `LIKE response INCLUDING ALL` 模擬傳錯的 INSERT，錯誤是 `InvalidTextRepresentation`（`(latitude,1.0)`），跑完 rollback，正式 response 表沒有寫入；`issubclass(InvalidTextRepresentation, DataError)` 是 True；`BAD_RATIO_LIMIT = 0.01`。12-18 補的小節：用專案的 `YoubikeStations` 和一筆合成 JSON（含多一個 `mday` 欄位）實跑：`validate_python(loads(body))` 回傳 list、元素是 `YoubikeStation`、`model_dump()` 10 個欄位；`validate_json(body)` 結果相同；`validate_python(body)` 丟 `ValidationError`，type 是 `list_type`。`ImportError`／`NameError` 與「同一個函式物件」為 Python 作用範圍的一般行為，範例沒有另外實跑。程式沒有改、沒跑測試（留到「幫我檢查」）。本筆記不增加驗收完成數。
+
+### 2026-12-18：`row_index` 怎麼找回壞站：位置在分開前就定好、raw 一份只有一列、表的列順序 vs 值裡面的順序
+
+問題（Andrew 12/18）：`row_index` 來自 error 的排序，怎能肯定它和 DB 一致？拿 `row_index` 去 DB 找，不見得找得到 bad row？error 是遞增還是遞減排序？`row_index` 是 3，找到來源和 id，但「第三筆」的前提是知道排序方式？JSON 沒有排序，DB 有？1831 站放在一起，是不是代表 good／bad 沒解決問題？分開之後 `row_index` 為什麼還找得到資料？DB 沒有 `row_index` 欄位，只能靠順序找？
+
+位置：`src/extract/quarantine.py`（12/18 14:06 存檔，`write_quarantine` 已合進 `finish_quarantine`）的 `errors_by_row`（第 30–59 行）、`partition_rows`（第 61–105 行）、`insert_each`（第 138–149 行）、`finish_quarantine`（第 151 行起）；`src/extract/youbike.py` 第 27、34、62 行。
+
+#### 整理後的理解（Andrew 12/18 的說法，加兩處修正）
+
+1. 解析後一份 JSON 變成一大堆站：`rows = loads(body)`，12/18 最新一批 1831 站。
+2. 以前一站壞掉會讓好站一起被拒；現在第一、二關把壞站挑出去、第三關每站一個 savepoint，好站照常寫進 `response`，壞站進 `ops.quarantine_records`。只有壞站超過 1%（`BAD_RATIO_LIMIT`，1831 站約 18 站）才整批擋，那是當初定的取捨（判斷是來源整個出問題）。
+3. 修正：想知道壞站的資訊，先看 `ops.quarantine_records`，它已經存了那一站的原文（`source_row`）和原因（`error_message`），不一定要回 raw。只有要對照官網最原始的內容時才回 `raw_bytes.body`：`source_row` 經過 `clean_json`，`\u0000`、NaN 會被換掉。
+4. 修正：JSON 陣列的 index 在「同一份 raw」裡是固定的。官網每次抓的順序可能不同，所以 `row_index` 一定和 `artifact_id` 成對用，只在那一份 `body` 裡找。
+
+#### 兩層：raw 一份一列，解析後一站一列
+
+| 層 | 存什麼 | 一份 JSON 變成幾列 | 會不會被壞站拖累 |
+|---|---|---|---|
+| raw（`raw_bytes`） | 官網回傳的整份原文，`body` 是 `bytea`，原封不動 | 1 列（12/18 實例 `id = 4271`，`body` 裡 1831 站） | 不會：驗證之前就獨立 commit，裡面有壞站也照存 |
+| 解析後（`response`） | 一站一列 | 1831 列（`id = 4271` 那批實數 1831） | 不會：這一層才分 good／bad |
+
+raw 故意存一整份，是為了保留「官網當時到底給了什麼」，重播、查證都從這裡來；`row_index` 找得回壞站，也是因為整份原文都還在。
+
+#### `row_index` 是哪裡的第幾個：分開之前就定好，之後只是跟著走
+
+- 不是「錯誤的排序」：每筆 pydantic 錯誤自己帶著位置 `loc`，例如 `(3, 'Quantity')` 是第 3 列的 `Quantity`。`errors_by_row` 第 41 行拿 `loc[0]` 這個「值」當 dict 的 key，錯誤遞增、遞減、亂序都一樣分到對的列。pydantic 實際上照 list 順序驗，錯誤通常是遞增，但程式不依賴它。
+- 唯一在意順序的是 `check_bad_ratio` 第 20 行 `sorted(bad, ...)`：自己照 `row_index` 由小到大排，只為了錯誤訊息列出最前面幾筆，不改 `rows`。
+- 第一關驗的是「沒分開的整份 `rows`」（第 69 行），所以錯誤位置就是原文陣列的位置。
+
+用 6 站追一遍（第 1、3 站欄位壞，第 2、4 站站號重複）：
+
+| 步驟 | 位置 | 手上的東西 | `row_index` 從哪來 |
+|---|---|---|---|
+| 0 | `youbike.py` 第 27 行 | `rows = loads(body)`，位置 0～5 | 這時就定了：原文陣列的位置 |
+| 1 | `quarantine.py` 第 69、72、77 行 | 第一關驗整份 `rows`，錯誤 `loc[0]` 是 1、3 | 驗的是沒分開的 `rows` → `bad` 收 `(1, …)`、`(3, …)` |
+| 2 | 第 79–82 行 | `valid_index = [0, 2, 4, 5]` | 記住剩下的好站原本是第幾個 |
+| 3 | 第 85–91 行 | `valid_rows` 只剩 4 站，重新從 0 數 | 這裡的位置被打亂，程式不拿它當 `row_index`；第 91 行的第二次驗證不在 try 裡，萬一出錯直接整批丟出，不會寫錯位置 |
+| 4 | 第 100–104 行 | 第二關 `zip(valid_index, models, keys)` | 取 `valid_index` 的 2、4（原文位置），不是 `valid_rows` 裡的 1、2 → `bad` 收 `(2, …)`、`(4, …)`；`good` 收 `(0, model)`、`(5, model)` |
+| 5 | `insert_each` 第 141、146 行 | 第三關 DB 擋下 | 用 `good` 裡帶著的 `row_index` |
+| 6 | `finish_quarantine` | 寫進 quarantine | 上面帶過來的值，加上 `artifact_id` |
+
+分開只發生在程式執行時的 list 裡；`row_index` 一路以 `(row_index, …)` 和那一站綁在同一組，沒有重算；raw 原文從頭到尾沒被拆開或刪掉。
+
+```python
+rows = ["A", "B壞", "C", "D壞", "E"]           # 原文，位置 0～4
+invalid = {1: "壞", 3: "壞"}                    # 第一關：位置來自整份 rows
+
+valid_index = []
+valid_rows = []
+for row_index in range(len(rows)):
+    if row_index not in invalid:
+        valid_index.append(row_index)           # 記原文位置：[0, 2, 4]
+        valid_rows.append(rows[row_index])      # 重新編號：["A", "C", "E"]，"E" 在這裡是第 2 個
+
+for row_index, value in zip(valid_index, valid_rows):
+    original = rows[row_index]                  # "E" 拿到的 row_index 是 4，回原文取還是 "E"
+```
+
+```python
+errors = [                                    # 故意遞減：第 3 列的錯排在第 1 列前面
+    {"loc": (3, "Quantity"), "msg": "should be >= 0"},
+    {"loc": (1, "sno"), "msg": "Field required"},
+]
+
+errors_of_row = {}
+for e in errors:
+    row_index = e["loc"][0]                   # 位置從錯誤自己身上拿，不看它排第幾；對到第 41 行
+    if row_index not in errors_of_row:
+        errors_of_row[row_index] = []
+    errors_of_row[row_index].append(e["msg"])
+```
+
+#### DB 沒有「第幾列」欄位，怎麼靠順序找：表的列順序 vs 值裡面的順序
+
+- `row_index` 存在 `ops.quarantine_records`（欄位：`source, artifact_id, row_index, source_row, error_message, run_id, ingestion_time`）；`raw_bytes` 和 `response` 都沒有這個欄位，也不需要。
+- 找的時候分兩步：
+
+```
+ops.quarantine_records         artifact_id = 4271, row_index = 3
+        │ 第一步：用 id 找，不靠順序
+        ▼
+raw_bytes WHERE id = 4271      只有 1 列，body 是 bytea：
+                               '[{站0}, {站1}, {站2}, {站3}, {站4}, ... 共 1831 個]'
+        │ 第二步：靠順序找，但這是 body「裡面」的順序
+        ▼
+body 陣列的第 3 個              {站3}
+```
+
+- 「DB 的順序不穩定」說的是表裡「多列之間」：`SELECT` 沒加 `ORDER BY` 時列的先後不保證。如果 1831 站存成 1831 列又沒有位置欄位，確實找不回來。
+- 但這 1831 站是「一列裡的一個值」（`bytea`，一串 bytes）。DB 存一個值就是原封不動存那串 bytes，不會調換裡面的內容；`src`、`dags` 裡也沒有任何 `UPDATE raw_bytes` 或 `DELETE`。
+- JSON：陣列 `[...]` 有順序，沒順序的是物件 `{...}` 的 key。`row_index` 用的是陣列位置；`loads` 照文字先後解開，同一份 `body` 每次解開第 3 個都是同一站。
+- `row_index` 從 0 數：3 是文字裡第 4 個 `{...}`。
+- `response` 也沒有 `row_index`：壞站本來就沒寫進去；好站在 `response` 要用站號＋`slot_time` 找，不是用位置。
+- 天氣的 `row_index` 是 `weather.body` 裡 `cwaopendata.dataset.Station` 這個陣列的位置（`weather_model.py` 第 37 行、`weather.py` 第 32 行），不是最外層。
+
+```sql
+SELECT convert_from(body, 'UTF8')::jsonb -> 3      -- -> 3：陣列的第 3 個（從 0 數），照 JSON 文字順序
+FROM raw_bytes
+WHERE id = 4271;                                    -- artifact_id：主鍵，只找到一列，不用排序
+```
+
+```python
+from json import loads
+
+def find_bad_row(conn, artifact_id, row_index):
+    raw = conn.execute("SELECT body FROM raw_bytes WHERE id = %s", (artifact_id,)).fetchone()
+    rows = loads(raw[0])          # 和 youbike.py 第 27 行同一個解法，順序一樣
+    return rows[row_index]        # 原始 JSON 陣列的第 row_index 個（從 0 數）
+```
+
+核對依據：`src/extract/quarantine.py`（12/18 14:06:54 存檔）、`src/extract/youbike.py`（12/16 20:02:49）、`src/extract/weather.py`（12/16 20:08:57）、`src/extract/weather_model.py`（12/17 14:08:28），12/18 讀取。實跑（Youbike/.venv 的 Python，scratchpad 一次性腳本，正式庫唯讀連線）：`ops.quarantine_records` 目前 0 筆，沒有真實壞站可以對；用專案的 `partition_rows`＋`YoubikeStations` 跑 6 站合成資料（第 1、3 站 `Quantity` 壞，第 2、4 站站號重複），`bad` 的 `row_index` 是 1、3、2、4，拿去重新 `loads(body)` 取都和原文相同，`good` 是 0、5；`raw_bytes.body` 型別是 `bytea`；`id = 4271` 的 `body` 陣列長度 1831，它的 batch 在 `response` 有 1831 列；同一份 raw 用 SQL `::jsonb -> 3` 和 Python `loads(body)[3]` 取到的都是站號 `500101004`、內容相同；`src`、`dags` 搜不到 `UPDATE raw_bytes`、`DELETE FROM raw`。錯誤倒序的範例為讀碼推論，沒有另外實跑。程式沒有改、沒跑測試（留到「幫我檢查」）。本筆記不增加驗收完成數。
