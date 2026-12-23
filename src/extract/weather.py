@@ -1,7 +1,9 @@
 import psycopg
+from datetime import timezone
 from config import get_env_variable
 from src.extract.http_download import download
-from src.extract.weather_model import Weather_Response
+from src.extract.weather_model import Weather_Response, Weather_Stations
+from src.extract.quarantine import partition_rows, check_bad_ratio, insert_each, finish_quarantine
     
 def extract_weather(url="https://cwaopendata.s3.ap-northeast-1.amazonaws.com/Observation/O-A0001-001.json"):
     size_limit = 10*1024*1024
@@ -13,15 +15,27 @@ def store_raw(body,conn):
     row = conn.execute("insert into weather(body) values (%s) returning id",(body,)).fetchone()
     id = row[0]
     return id
+
+def observation_key(station):
+    """ 判斷重複用的鍵：站號＋觀測時間（正式程式和測試共用同一個） """
+    # 時間先轉成 UTC：同一刻的不同寫法（+08:00／Z）才會算同一個
+    observe_time_utc = station.observe_time.astimezone(timezone.utc)
+    # 用字串當鍵：重複時錯誤訊息會直接印出這個鍵，字串才好讀
+    return f"{station.station_id} {observe_time_utc.isoformat()}"
+
 def store_weather_observation(conn, raw_id):
     raw = conn.execute("select body from weather where id= %s",(raw_id,)).fetchone()
     if raw is None:
         raise ValueError(f"找不到 id={raw_id} 的 weather 原始資料")
     body = raw[0]
-    r=Weather_Response.model_validate_json(body)
-    with conn.transaction():
-        for station in r.stations:
-            conn.execute(
+    r = Weather_Response.model_validate_json(body)  # 外層：發布時間、站的陣列不是空的；壞了整批擋
+    rows = r.stations  # 每站的原文，還沒驗
+
+    # 第一、二關：整份驗、壞站引去 quarantine；同一站同一個觀測時間出現超過一次也引去
+    good, bad = partition_rows(rows, Weather_Stations.validate_python, observation_key)
+    check_bad_ratio(bad, len(rows))
+    def upsert(station):
+        conn.execute(
             """
             INSERT INTO weather_observation
             (raw_id,station_id,latitude,longitude,publish_time,observe_time,
@@ -50,6 +64,10 @@ def store_weather_observation(conn, raw_id):
                   station.Temperature,station.Temperature_code,station.Humidity,station.Humidity_code,
                   station.WindSpeed,station.WindSpeed_code,station.Pressure,station.Pressure_code,
                   station.RainfallDailyCumulative,station.RainfallDailyCumulative_code))
+    with conn.transaction():
+        # 第三關：每站一個 savepoint，DB 擋下的只回滾那一站
+        insert_each(conn, good, upsert, rows, bad)
+        finish_quarantine(conn, "weather", raw_id, rows, bad)  # 超過門檻：外層 transaction 一起回滾
 def ingest_weather(dsn=None):
     if dsn is None:
         dsn = get_env_variable("YOUBIKE_DATABASE_URL")

@@ -1,12 +1,12 @@
-from typing import Annotated,List,Literal,Optional
+from typing import Annotated,Any,List,Literal,Optional
 from pydantic import BaseModel,ConfigDict,Field,TypeAdapter,AliasPath,BeforeValidator,AwareDatetime
 from src.extract.weather_code import weather_error_code,codes
 def transform_invalid_code(code):
-    if code in codes:
+    if isinstance(code, str) and code in codes:  # 不是字串（物件、陣列）不能拿去比 set，交給後面的型別檢查擋
         return None
     return code
 def keep_error_code(code):
-    if code in codes:
+    if isinstance(code, str) and code in codes:
         return code
     return None
 class Weather_Station(BaseModel):
@@ -31,7 +31,7 @@ class Weather_Station(BaseModel):
 """ check every station at same time, each station is on the list"""
 Weather_Stations = TypeAdapter(Annotated[List[Weather_Station], Field(min_length=1)])
 
-""" whole response: official publish time (cwaopendata.sent) + every station """
+""" whole response: official publish time (cwaopendata.sent) + every station as raw data; stations are validated with Weather_Stations in weather.py """
 class Weather_Response(BaseModel):
     published_at: AwareDatetime = Field(validation_alias=AliasPath("cwaopendata", "sent"), description="official publish time")
-    stations: List[Weather_Station] = Field(validation_alias=AliasPath("cwaopendata", "dataset", "Station"), min_length=1, description="every station in this response")
+    stations: List[Any] = Field(validation_alias=AliasPath("cwaopendata", "dataset", "Station"), min_length=1, description="every station in this response")
