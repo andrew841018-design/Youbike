@@ -9,7 +9,8 @@ from threading import Thread
 
 def test_extract_raw_body(test_conn):
     before = test_conn.execute("SELECT count(DISTINCT batch_id) FROM raw_bytes").fetchone()[0]
-    slot_time = test_conn.execute("SELECT MAX(slot_time)+ INTERVAL '60 minutes' FROM raw_bytes").fetchone()[0]
+    # 取「最新 raw」和「現在這個整點」較晚的那個再加 60 分：一定是未來的 slot，不會過期被記成 missing，也不會撞到已經有的 raw
+    slot_time = test_conn.execute("SELECT GREATEST(MAX(slot_time), date_trunc('hour', now())) + INTERVAL '60 minutes' FROM raw_bytes").fetchone()[0]
     extract_youbike(slot_time=slot_time)
     after = test_conn.execute("SELECT count(DISTINCT batch_id) FROM raw_bytes").fetchone()[0]
     assert after == before + 1
