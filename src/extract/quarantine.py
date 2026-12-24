@@ -149,8 +149,11 @@ def insert_each(conn, good, insert_one, rows, bad):
     return inserted
 
 def finish_quarantine(conn, source, artifact_id, rows, bad, run_id=None):
-    """ 寫完再檢查一次門檻（超過就丟錯，還沒 commit，這批一起回滾）；沒超過就把壞列寫進 quarantine """
+    """ 寫完再檢查一次門檻（超過就丟錯，還沒 commit，這批一起回滾）；
+        沒超過就先刪這份 raw 的舊紀錄，再寫這次的壞列：表裡是最近一次成功執行時被擋下的列 """
     check_bad_ratio(bad, len(rows))
+    # source 也要比：不同來源的 raw 各自編號，id 可能剛好一樣
+    conn.execute("DELETE FROM ops.quarantine_records WHERE source = %s AND artifact_id = %s", (source, artifact_id))
     for row_index, row, message in bad:
         cleaned_row = clean_json(row)
         row_json = Jsonb(cleaned_row)  # 告訴 psycopg 這個值要存成 jsonb
@@ -159,5 +162,4 @@ def finish_quarantine(conn, source, artifact_id, rows, bad, run_id=None):
             """
             INSERT INTO ops.quarantine_records (source, artifact_id, row_index, source_row, error_message, run_id)
             VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT (source, artifact_id, row_index) DO NOTHING
             """, (source, artifact_id, row_index, row_json, cleaned_message, run_id))
