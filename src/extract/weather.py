@@ -1,3 +1,5 @@
+import argparse
+import logging
 import psycopg
 from datetime import timezone
 from config import get_env_variable
@@ -77,9 +79,25 @@ def ingest_weather(dsn=None):
         store_weather_observation(conn,id)
     return id
 
+def replay_weather(raw_id):
+    """ 重播正式庫裡一份已經存好的 raw：不下載、不存新的 raw，用現在的規則重新驗證。
+        補進原本沒寫進去的站；已經寫進去的站，這份 raw 的發布時間比較新才會更新 """
+    dsn = get_env_variable("YOUBIKE_DATABASE_URL")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        store_weather_observation(conn, raw_id)
 
-        
 if __name__ == "__main__":
-    dsn = get_env_variable("YOUBIKE_TEST_DATABASE_URL")
-    ingest_weather(dsn)
+    # 預設只顯示 WARNING 以上，要設成 INFO 才看得到重播完成的訊息
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logger = logging.getLogger(__name__)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--raw_id", type=int, nargs="+", help="重播正式庫的這幾份 raw（正式庫 weather.id），避開每小時 :23 的排程；沒給就抓一份新的，寫進測試庫")
+    args = parser.parse_args()
+    if args.raw_id is None:
+        dsn = get_env_variable("YOUBIKE_TEST_DATABASE_URL")
+        ingest_weather(dsn)
+    else:
+        for raw_id in args.raw_id:
+            replay_weather(raw_id)
+            logger.info("raw_id=%s 重播完成", raw_id)  # 中途失敗會停：看得到停在哪一份
 

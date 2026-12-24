@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from src.extract.weather import extract_weather, store_raw, store_weather_observation, observation_key
 import src.extract.quarantine as quarantine
+import src.extract.weather_model as weather_model
 from src.extract.weather_model import Weather_Stations
 
 @pytest.fixture(scope="module")
@@ -42,17 +43,17 @@ def raw_exists(conn, raw_id):
     first_row = result.fetchone()
     return first_row[0]
 
-def station_observation_exists(conn, raw_id, station_id, observe_time):
+def check_good_station(conn, station_id, observe_time):
     # 回傳 True／False：這站這個時間有沒有寫進表（主鍵是站＋時間，最多一列）
     # 也要比觀測時間：同一站在原文裡可能還有別的時間，那一列照常寫入，不該算進來
-    result = conn.execute("select exists(select 1 from weather_observation where raw_id = %s and station_id = %s and observe_time = %s)",
-                          (raw_id, station_id, observe_time))
+    result = conn.execute("select exists(select 1 from weather_observation where station_id = %s and observe_time = %s)",
+                          (station_id, observe_time))
     first_row = result.fetchone()
     return first_row[0]
 
 # weather_body 是即時抓的，氣象署本身也可能有壞站：只確認我們弄壞的那幾站在 quarantine，
 # 而且每一站不是寫進去、就是進 quarantine（兩邊加起來是總站數），不寫死只有哪幾列
-def assert_check(conn, raw_id, stations, broken):
+def check_bad_station(conn, raw_id, stations, broken):
     rows = quarantined(conn, raw_id)
     for row_index in broken:
         assert (row_index,) in rows  # 弄壞的那站一定在 quarantine
@@ -73,7 +74,7 @@ def test_db_rejected_station_goes_to_quarantine(test_conn, weather_body, monkeyp
     set_latitude(stations[index], "91")  # 模型放行、DB 的 CHECK 擋：savepoint 只回滾這一站
     raw_id = store_raw(json.dumps(data).encode(), test_conn)
     store_weather_observation(test_conn, raw_id)
-    assert_check(test_conn, raw_id, stations, [index])
+    check_bad_station(test_conn, raw_id, stations, [index])
 
 def test_station_id_with_nul_goes_to_quarantine(test_conn, weather_body, monkeypatch):
     monkeypatch.setattr(quarantine, "BAD_RATIO_LIMIT", 0.5)
@@ -85,7 +86,7 @@ def test_station_id_with_nul_goes_to_quarantine(test_conn, weather_body, monkeyp
     stations[index]["StationId"] += "\u0000"  # 模型放行；PostgreSQL text 存不了 \u0000 → DataError
     raw_id = store_raw(json.dumps(data).encode(), test_conn)
     store_weather_observation(test_conn, raw_id)
-    assert_check(test_conn, raw_id, stations, [index])
+    check_bad_station(test_conn, raw_id, stations, [index])
     result = test_conn.execute("select source_row from ops.quarantine_records where source = 'weather' and artifact_id = %s and row_index = %s", (raw_id, index))
     first_row = result.fetchone()
     source_row = first_row[0]
@@ -101,7 +102,7 @@ def test_invalid_station_goes_to_quarantine(test_conn, weather_body, monkeypatch
     del stations[index]["StationId"]  # 只有一站模型不合格
     raw_id = store_raw(json.dumps(data).encode(), test_conn)
     store_weather_observation(test_conn, raw_id)
-    assert_check(test_conn, raw_id, stations, [index])
+    check_bad_station(test_conn, raw_id, stations, [index])
 
 def test_same_moment_two_timezones_goes_to_quarantine(test_conn, weather_body, monkeypatch):
     monkeypatch.setattr(quarantine, "BAD_RATIO_LIMIT", 0.5)
@@ -119,9 +120,9 @@ def test_same_moment_two_timezones_goes_to_quarantine(test_conn, weather_body, m
     stations.append(duplicate)
     raw_id = store_raw(json.dumps(data).encode(), test_conn)
     store_weather_observation(test_conn, raw_id)
-    assert_check(test_conn, raw_id, stations, [index, len(stations) - 1])
+    check_bad_station(test_conn, raw_id, stations, [index, len(stations) - 1])
     station_id = stations[index]["StationId"]
-    assert not station_observation_exists(test_conn, raw_id, station_id, station.observe_time)  # 不知道哪一列才對，這站這個時間都不寫
+    assert not check_good_station(test_conn, station_id, station.observe_time)  # 不知道哪一列才對，這站這個時間都不寫
 
 # observation_key 自己的規則：上面幾支的「好站」也是用它挑的，鍵寫得太粗（例如只看站號）那幾支抓不到，
 # 所以用手寫的站、寫死答案再測一次
@@ -168,6 +169,31 @@ def test_db_rolls_back_when_bad_ratio_exceeded(test_conn, weather_body, monkeypa
     assert observation_count(test_conn, raw_id) == 0  # 已經寫的好站一起回滾
     assert quarantined(test_conn, raw_id) == []        # 整份擋不寫 quarantine
     assert raw_exists(test_conn, raw_id)               # 原始回應還在，規則修好可以重播
+
+# 規則修好後重播同一份 raw：原本被擋的站補進正式表、quarantine 的舊紀錄消失
+def test_replay_after_rule_fix(test_conn, weather_body, monkeypatch):
+    monkeypatch.setattr(quarantine, "BAD_RATIO_LIMIT", 0.5)
+    data = json.loads(weather_body)
+    stations = data["cwaopendata"]["dataset"]["Station"]
+    good = good_stations(stations)
+    test_conn.execute("delete from weather_observation")  # 先清空，這次寫入才不會撞到舊列；測試結束 rollback 會還原
+    index, station = good[0]
+    stations[index]["WeatherElement"]["Now"]["Precipitation"] = "T"  # T 是雨跡，現在的規則認得
+    raw_id = store_raw(json.dumps(data).encode(), test_conn)
+
+    # 第一次：假裝規則還沒修好，不認得 T，這站會被擋
+    old_rules = weather_model.codes
+    new_rules = old_rules - {"T"}
+    monkeypatch.setattr(weather_model, "codes", new_rules)
+    store_weather_observation(test_conn, raw_id)
+    assert (index,) in quarantined(test_conn, raw_id)  # 重播前在 quarantine
+    assert not check_good_station(test_conn, station.station_id, station.observe_time)  # 重播前還沒寫進正式表
+
+    # 第二次：規則修好了，重播同一份 raw
+    monkeypatch.setattr(weather_model, "codes", old_rules)
+    store_weather_observation(test_conn, raw_id)
+    assert check_good_station(test_conn, station.station_id, station.observe_time)  # 補進正式表
+    assert (index,) not in quarantined(test_conn, raw_id)  # 舊紀錄消失
 
 # 欄位契約（D43）：官方改格式的三種樣子。每一站都改：官方改格式是整份一起變；
 # 只壞一站會進 quarantine、不丟錯，每站都壞（超過 1%）才一定整批擋
