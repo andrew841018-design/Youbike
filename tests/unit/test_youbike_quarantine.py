@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import psycopg
 import pytest
 import src.extract.quarantine as quarantine
+import src.extract.youbike as youbike
 from src.extract.youbike import load_youbike
 
 def build_station(sno, **change):
@@ -123,5 +124,38 @@ def test_replay_does_not_duplicate_quarantine(test_conn, insert_raw, monkeypatch
     monkeypatch.setattr(quarantine, "BAD_RATIO_LIMIT", 0.5)
     raw_id, batch_id = insert_raw([build_station("1"), build_station("2", latitude=91), build_station("3")])
     assert load_youbike(batch_id) == (2, 0, 1)
-    assert load_youbike(batch_id) == (0, 2, 1)  # 重播：好的兩站跳過，壞的那列撞唯一鍵什麼都不做
+    assert load_youbike(batch_id) == (0, 2, 1)  # 重播：好的兩站跳過，壞的那列先刪舊紀錄再寫，還是一筆
     assert len(quarantined(test_conn, raw_id)) == 1
+
+# extract_youbike 自己存 raw、寫 run_status：只給一個沒人用過的時段，測完把這個時段寫的全部刪掉
+@pytest.fixture
+def empty_slot(test_conn, test_dsn):  # test_conn 會先確認連的是測試庫
+    random_slot = uuid.uuid4().int % 1_000_000
+    slot_time = datetime(2090, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=30 * random_slot)
+    try:
+        yield slot_time
+    finally:
+        with psycopg.connect(test_dsn, autocommit=True) as conn:
+            # quarantine 要靠 raw_bytes 查 id，所以最先刪；response 參照 raw_bytes，所以 raw_bytes 最後刪
+            conn.execute("DELETE FROM ops.quarantine_records WHERE source = 'youbike' AND artifact_id IN (SELECT id FROM raw_bytes WHERE slot_time = %s)", (slot_time,))
+            conn.execute("DELETE FROM response WHERE slot_time = %s", (slot_time,))
+            conn.execute("DELETE FROM run_status WHERE slot_time = %s", (slot_time,))
+            conn.execute("DELETE FROM raw_bytes WHERE slot_time = %s", (slot_time,))
+
+def test_run_status_counts_and_quarantine_run_id(test_conn, empty_slot, monkeypatch):
+    monkeypatch.setattr(quarantine, "BAD_RATIO_LIMIT", 0.5)
+    rows = [build_station("1"), build_station("2", Quantity=-1), build_station("3")]
+    body = json.dumps(rows).encode()
+    def fake_download(*args, **kwargs):
+        return body
+    monkeypatch.setattr(youbike, "download", fake_download)  # 不連網
+    youbike.extract_youbike(slot_time=empty_slot)  # 第一次：下載、存 raw、寫入
+    youbike.extract_youbike(slot_time=empty_slot)  # 第二次：raw 已經在，走重播
+
+    result = test_conn.execute("SELECT run_id, inserted_count, skipped_count, rejected_count FROM run_status WHERE slot_time = %s ORDER BY started_at", (empty_slot,))
+    first_run, second_run = result.fetchall()
+    assert first_run[1:] == (2, 0, 1)
+    assert second_run[1:] == (0, 2, 1)
+
+    result = test_conn.execute("SELECT run_id FROM ops.quarantine_records WHERE source = 'youbike' AND artifact_id = (SELECT id FROM raw_bytes WHERE slot_time = %s)", (empty_slot,))
+    assert result.fetchall() == [(second_run[0],)]
