@@ -1,0 +1,16 @@
+# 白名單：先全部擋掉，再放行映像要用的。專案根目錄有 .env 和它的備份，漏擋一個就會進映像
+*
+!config.py
+!requirements-dbt.txt
+!src
+!dags
+!dbt
+!docker/airflow
+# 本機跑出來的東西
+**/__pycache__
+**/.DS_Store
+**/.env*
+dbt/target
+dbt/logs
+dbt/dbt_packages
+dbt/.user.yml

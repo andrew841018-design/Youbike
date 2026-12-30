@@ -1,0 +1,41 @@
+#!/bin/bash
+# push 前檢查：要推的每個分支 commit，README 的架構圖要跟那個 commit 的程式對得上。
+# 啟用（每個 clone 做一次）：git config core.hooksPath .githooks
+# 用要推的那個 commit 裡的 scripts/architecture.py 檢查，不用工作區的版本。
+# tag 不檢查；這個功能之前的舊 commit（沒有腳本或沒有標記）直接放行。
+zero="0000000000000000000000000000000000000000"
+root="$(git rev-parse --show-toplevel)"
+# 取出來的腳本放在 scripts/ 底下：腳本用自己所在位置的上一層當專案根
+script="$root/scripts/.architecture_pre_push.py"
+cleanup() {
+    if [ -e "$script" ]; then
+        mv "$script" ~/.Trash/architecture_pre_push_$$.py
+    fi
+}
+trap cleanup EXIT
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+    # 刪除分支：沒有東西要檢查
+    if [ "$local_sha" = "$zero" ]; then
+        continue
+    fi
+    # 只檢查分支，不檢查 tag
+    case "$remote_ref" in
+        refs/heads/*) ;;
+        *) continue ;;
+    esac
+    # 舊 commit 沒有產圖腳本：放行
+    if ! git cat-file -e "$local_sha:scripts/architecture.py" 2>/dev/null; then
+        continue
+    fi
+    # 舊 commit 的 README 還沒有標記：放行
+    if ! git show "$local_sha:README.md" | grep -q -- "<!-- architecture:start -->"; then
+        continue
+    fi
+    git show "$local_sha:scripts/architecture.py" > "$script"
+    if ! /usr/bin/python3 -I "$script" --check --ref "$local_sha"; then
+        echo "擋下 push：$remote_ref 的 commit ${local_sha:0:7} 架構圖過時。" >&2
+        status=1
+    fi
+done
+exit $status

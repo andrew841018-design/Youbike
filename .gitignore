@@ -10,7 +10,9 @@ dbt/target/
 dbt/logs/
 .DS_Store
 .env.*
-docs/raw_bytes_lab_state.json
+# docker/backup.sh 做出來的備份
+*.dump
+*.dump.partial
 
 # Markdown stays local except these three project documents
 *.[mM][dD]
