@@ -43,7 +43,7 @@ def controlled_raw_http_server():
             thread.join()
 
 @pytest.fixture
-def existing_raw(test_conn):
+def existing_raw(saved_batches, test_conn):
     batch_id = "a10a2ce6-b198-42fb-9cd6-2c0a629633f5"
     row = test_conn.execute("SELECT batch_id, slot_time, body FROM raw_bytes WHERE batch_id = %s", (batch_id,)).fetchone()
     if row is None:
