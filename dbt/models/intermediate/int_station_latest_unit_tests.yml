@@ -1,0 +1,49 @@
+unit_tests:
+  - name: int_station_latest_replay_keeps_latest_name
+    model: int_station_latest
+    description: "重播舊的時段：剛載入的是改名前的舊名字，結果要留時段最新的新名字。"
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: ref('stg_youbike_snapshot')
+        rows:
+          # 1 號站 11-20 改名，11-10 那一格今天才重播進來
+          - {
+              station_id: "500101001",
+              station_name: "YouBike2.0_舊名",
+              station_area: "大安區",
+              slot_time: "2026-11-10 09:00:00+00",
+              ingested_at: "2026-12-25 02:00:00+00",
+            }
+          - {
+              station_id: "500101001",
+              station_name: "YouBike2.0_新名",
+              station_area: "大安區",
+              slot_time: "2026-11-20 09:00:00+00",
+              ingested_at: "2026-11-20 09:00:40+00",
+            }
+          # 2 號站沒有新載入的資料，不用重算
+          - {
+              station_id: "500101002",
+              station_name: "YouBike2.0_沒變",
+              station_area: "信義區",
+              slot_time: "2026-11-20 09:00:00+00",
+              ingested_at: "2026-11-20 09:00:40+00",
+            }
+      - input: this
+        rows:
+          - {
+              station_id: "500101001",
+              station_name: "YouBike2.0_新名",
+              station_area: "大安區",
+              last_ingested_at: "2026-11-20 09:00:40+00",
+            }
+    expect:
+      rows:
+        - {
+            station_id: "500101001",
+            station_name: "YouBike2.0_新名",
+            station_area: "大安區",
+            last_ingested_at: "2026-11-20 09:00:40+00",
+          }

@@ -2,6 +2,8 @@ models:
   - name: mart_station_hourly_youbike_merge
     description: "每個 YouBike 站、每小時一筆，加上附近的天氣。天氣是 20 公里內最近的氣象站量的，不是站點本身的天氣。沒配到氣象站、或那小時沒有天氣，就不會有這筆。"
     columns:
+      - name: was_closed
+        description: "跟 mart_station_hourly 的同一欄一樣：這個小時裡官方有標過停用。"
       - name: weather_station_id
         description: "用的是哪個氣象站：離站點最近、20 公里內的那一站。"
       - name: observe_time

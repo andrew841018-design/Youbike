@@ -3,7 +3,7 @@ unit_tests:
   # 定案（2026-12-07 Andrew「照建議」）：is_weekend＝週六、週日；is_workday＝不放假（含補班的週六），跟週末分開判斷。
   #   2026-12-08 Andrew「拿掉」dim_date 的 is_holiday、holiday_name（這個專案沒有地方用到），expect 跟著拿掉這兩欄。
   # given 的 is_day_off 是 calendar_day 的是否放假（true＝放假）。
-  # given 只填 dim_date 會用到的 local_date、is_day_off、note，其他欄位 dbt 補 NULL；expect 只比下面列出的欄位。
+  # given 只填 int_calendar_day 會用到的 local_date、is_day_off、note，其他欄位 dbt 補 NULL；expect 只比下面列出的欄位。
   #
   # 每筆在抓什麼錯：
   # - 2026-03-07 一般週六（放假、沒備註）：唯一一筆「放假但沒備註」；is_workday 寫成「有備註的放假才不上班」會變 true
@@ -12,7 +12,7 @@ unit_tests:
   # - 2025-02-08 週六補行上班（真資料：114 年辦公日曆這天是 六、0、補行上班；2026、2027 兩年都沒有補班，所以只能用 fixture）：
   #   唯一一筆「上班而且有備註」；is_workday 寫成「不是週末」或「沒備註才上班」都會變 false
   - name: day_flags_kept_apart
-    model: dim_date
+    model: int_calendar_day
     given:
       - input: ref('stg_calendar_day')
         rows:
