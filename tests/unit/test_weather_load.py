@@ -3,6 +3,8 @@ import json
 import pytest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+import psycopg
+import src.extract.weather as weather
 from src.extract.weather import extract_weather, store_raw, store_weather_observation, observation_key
 import src.extract.quarantine as quarantine
 import src.extract.weather_model as weather_model
@@ -22,11 +24,16 @@ def test_same_table_update_twice(test_conn, weather_body, monkeypatch):
     monkeypatch.setattr(quarantine, "BAD_RATIO_LIMIT", 0.5)  # 氣象署本身壞站超過 1% 時，這支要驗的是重播不變，不是門檻
     test_conn.execute("delete from weather_observation")  # 先清空，這次寫入才不會撞到舊列；測試結束 rollback 會還原
     raw_id = store_raw(weather_body, test_conn)
-    store_weather_observation(test_conn, raw_id)
+    first_counts = store_weather_observation(test_conn, raw_id)
     before = test_conn.execute("select * from weather_observation where raw_id = %s order by station_id", (raw_id,)).fetchall()
-    store_weather_observation(test_conn, raw_id)
+    second_counts = store_weather_observation(test_conn, raw_id)
     after = test_conn.execute("select * from weather_observation where raw_id = %s order by station_id", (raw_id,)).fetchall()
     assert after == before
+    # 回傳的三個數字是 run_status 的筆數：第一次全部寫進去，第二次發布時間沒變，全部算「沒寫」
+    inserted, skipped, rejected = first_counts
+    assert inserted == len(before)
+    assert skipped == 0
+    assert second_counts == (0, inserted, rejected)
 
 def quarantined(conn, raw_id):
     result = conn.execute("select row_index from ops.quarantine_records where source = 'weather' and artifact_id = %s order by row_index", (raw_id,))
@@ -224,3 +231,50 @@ def test_format_change_stops_whole_raw(test_conn, weather_body, break_station):
     assert observation_count(test_conn, raw_id) == 0  # 整份停：一列都沒寫
     assert quarantined(test_conn, raw_id) == []        # 寫入前就整份擋，也不寫 quarantine
     assert raw_exists(test_conn, raw_id)              # 原始回應還在，規則修好可以重播
+
+# 擷取的執行紀錄：ingest_weather 用自己的 autocommit 連線，寫進去就真的存了，測完要自己刪
+FAILED_SLOT = datetime(2099, 1, 1, tzinfo=timezone.utc)
+
+@pytest.fixture
+def run_conn(test_dsn, test_conn):  # test_conn 會先確認連的是測試庫
+    started = datetime.now(timezone.utc)
+    with psycopg.connect(test_dsn, autocommit=True) as conn:
+        last_raw_id = conn.execute("select coalesce(max(id), 0) from weather").fetchone()[0]
+        yield conn
+        # 測試中途失敗也會跑到這裡：測試開始之後存的 raw、它寫的觀測和壞列、這次的執行紀錄（含 2099 那筆）都刪掉
+        conn.execute("delete from weather_observation where raw_id > %s", (last_raw_id,))
+        conn.execute("delete from ops.quarantine_records where source = 'weather' and artifact_id > %s", (last_raw_id,))
+        conn.execute("delete from weather where id > %s", (last_raw_id,))
+        conn.execute("delete from run_status where source = 'weather' and slot_time >= %s", (started,))
+
+def test_download_failure_is_recorded(test_dsn, run_conn, monkeypatch):
+    # 下載失敗：沒有 raw，但 run_status 要有一筆 failed，runbook 才查得到原因
+    def broken_download():
+        raise ConnectionError("CWA is down")
+    monkeypatch.setattr(weather, "extract_weather", broken_download)
+    with pytest.raises(ConnectionError):
+        weather.ingest_weather(test_dsn, slot_time=FAILED_SLOT, retry_count=2)
+    rows = run_conn.execute(
+        "select status, error_code, retry_count from run_status where source = 'weather' and slot_time = %s",
+        (FAILED_SLOT,)).fetchall()
+    assert rows == [("failed", "CWA is down", 2)]
+
+def test_manual_run_without_slot_time(test_dsn, run_conn, weather_body, monkeypatch):
+    # 手動跑不給 slot_time：用現在的時間記一筆 succeeded，三個數字加起來是總站數
+    monkeypatch.setattr(quarantine, "BAD_RATIO_LIMIT", 0.5)
+    data = json.loads(weather_body)
+    stations = data["cwaopendata"]["dataset"]["Station"]
+    for station in stations:
+        # 觀測時間改到 2099 年：不會更新到測試庫原有的觀測，清理時也就不會誤刪
+        station["ObsTime"]["DateTime"] = "2099-01-01T00:00:00+08:00"
+    body = json.dumps(data).encode()
+    monkeypatch.setattr(weather, "extract_weather", lambda: body)
+    started = datetime.now(timezone.utc)
+    weather.ingest_weather(test_dsn)
+    row = run_conn.execute(
+        "select status, slot_time, inserted_count + skipped_count + rejected_count from run_status"
+        " where source = 'weather' and slot_time >= %s", (started,)).fetchone()
+    status, slot_time, station_count = row
+    assert status == "succeeded"
+    assert slot_time - started < timedelta(minutes=1)
+    assert station_count == len(stations)

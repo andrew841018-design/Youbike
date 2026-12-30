@@ -159,3 +159,58 @@ def test_run_status_counts_and_quarantine_run_id(test_conn, empty_slot, monkeypa
 
     result = test_conn.execute("SELECT run_id FROM ops.quarantine_records WHERE source = 'youbike' AND artifact_id = (SELECT id FROM raw_bytes WHERE slot_time = %s)", (empty_slot,))
     assert result.fetchall() == [(second_run[0],)]
+
+class DownloadTimeout(BaseException):
+    """ 模擬任務逾時：Airflow 丟的是 BaseException，不是 Exception """
+
+def test_timeout_is_recorded_as_failed(test_conn, empty_slot, monkeypatch):
+    # 任務逾時丟的不是 Exception：紀錄也要改成 failed，不能停在 running
+    def slow_download(*args, **kwargs):
+        raise DownloadTimeout("too slow")
+    monkeypatch.setattr(youbike, "download", slow_download)
+    with pytest.raises(DownloadTimeout):
+        youbike.extract_youbike(slot_time=empty_slot)
+    result = test_conn.execute("SELECT status, error_code FROM run_status WHERE slot_time = %s", (empty_slot,))
+    assert result.fetchall() == [("failed", "too slow")]
+
+def test_lost_connection_still_raises_original_error(test_conn, empty_slot, monkeypatch):
+    # 下載途中資料庫連線斷掉：failed 寫不進去，但外面要看到的是原本的錯誤，不是資料庫的連線錯誤
+    slot_id = int(empty_slot.timestamp() // 60 // 30)  # extract_youbike 用這個數字拿 advisory lock，靠它找到那條連線
+    def broken_download(*args, **kwargs):
+        test_conn.execute("SELECT pg_terminate_backend(pid, 5000) FROM pg_locks WHERE locktype = 'advisory' AND objid = %s", (slot_id,))
+        raise RuntimeError("original error")
+    monkeypatch.setattr(youbike, "download", broken_download)
+    with pytest.raises(RuntimeError, match="original error"):
+        youbike.extract_youbike(slot_time=empty_slot)
+    result = test_conn.execute("SELECT status FROM run_status WHERE slot_time = %s", (empty_slot,))
+    assert result.fetchall() == [("running",)]
+
+
+def test_unknown_raw_commit_is_not_downloaded_again(test_conn, empty_slot, monkeypatch):
+    # raw 已經存進資料庫，程式還不知道有沒有存成功，連線就斷了
+    slot_id = int(empty_slot.timestamp() // 60 // 30)  # extract_youbike 用這個數字拿 advisory lock，靠它找到那條連線
+    body = json.dumps([build_station("1")]).encode()
+    downloads = []
+    def fake_download(*args, **kwargs):
+        downloads.append("download")
+        return body
+    monkeypatch.setattr(youbike, "download", fake_download)
+
+    def connection_lost(*args):  # load_youbike 是存完 raw 的下一步，在這裡切斷連線
+        test_conn.execute("SELECT pg_terminate_backend(pid, 5000) FROM pg_locks WHERE locktype = 'advisory' AND objid = %s", (slot_id,))
+        raise psycopg.OperationalError("connection lost")
+    with monkeypatch.context() as broken:
+        broken.setattr(youbike, "load_youbike", connection_lost)
+        with pytest.raises(psycopg.OperationalError, match="connection lost"):
+            youbike.extract_youbike(slot_time=empty_slot)
+    raw = test_conn.execute("SELECT batch_id FROM raw_bytes WHERE slot_time = %s", (empty_slot,)).fetchall()
+    assert len(raw) == 1
+    batch_id = raw[0][0]
+    assert response_count(test_conn, batch_id) == 0
+
+    youbike.extract_youbike(slot_time=empty_slot)  # 重跑：用已經存下來的 raw，不再下載
+    assert downloads == ["download"]
+    assert response_count(test_conn, batch_id) == 1
+    # 斷線那次的紀錄停在 running（連線沒了，寫不回去），重跑那次是 succeeded
+    result = test_conn.execute("SELECT status FROM run_status WHERE slot_time = %s ORDER BY started_at", (empty_slot,))
+    assert result.fetchall() == [("running",), ("succeeded",)]

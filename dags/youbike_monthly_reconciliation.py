@@ -1,7 +1,9 @@
 from datetime import datetime as DateTime,timezone
 from airflow.sdk import DAG
+import sys
 from pathlib import Path
 youbike_root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(youbike_root))
 
 from airflow.providers.standard.operators.bash import BashOperator
 with DAG(

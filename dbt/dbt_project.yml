@@ -2,3 +2,9 @@ name: youbike
 version: '1.0'
 profile: youbike
 model-paths: ["models"]
+models:
+  youbike:
+    marts:
+      # Metabase 用的只讀帳號：只能看 marts。只有 docker-compose.yml 會設這個變數；沒設就不給任何人
+      +grants:
+        select: "{{ [env_var('YOUBIKE_BI_ROLE')] if env_var('YOUBIKE_BI_ROLE', '') else [] }}"

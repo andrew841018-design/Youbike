@@ -1,11 +1,12 @@
 import argparse
 import logging
 import psycopg
-from datetime import timezone
+from datetime import datetime as DateTime, timezone
 from config import get_env_variable
 from src.extract.http_download import download
 from src.extract.weather_model import Weather_Response, Weather_Stations
 from src.extract.quarantine import partition_rows, check_bad_ratio, insert_each, finish_quarantine
+from src.run_status import record_run
     
 def extract_weather(url="https://cwaopendata.s3.ap-northeast-1.amazonaws.com/Observation/O-A0001-001.json"):
     size_limit = 10*1024*1024
@@ -25,7 +26,8 @@ def observation_key(station):
     # 用字串當鍵：重複時錯誤訊息會直接印出這個鍵，字串才好讀
     return f"{station.station_id} {observe_time_utc.isoformat()}"
 
-def store_weather_observation(conn, raw_id):
+def store_weather_observation(conn, raw_id, run_id=None):
+    """ 回傳三個數字：寫進去的站、沒有比較新所以沒寫的站、被擋下的壞站 """
     raw = conn.execute("select body from weather where id= %s",(raw_id,)).fetchone()
     if raw is None:
         raise ValueError(f"找不到 id={raw_id} 的 weather 原始資料")
@@ -36,8 +38,10 @@ def store_weather_observation(conn, raw_id):
     # 第一、二關：整份驗、壞站引去 quarantine；同一站同一個觀測時間出現超過一次也引去
     good, bad = partition_rows(rows, Weather_Stations.validate_python, observation_key)
     check_bad_ratio(bad, len(rows))
+    unchanged = 0
     def upsert(station):
-        conn.execute(
+        nonlocal unchanged
+        result = conn.execute(
             """
             INSERT INTO weather_observation
             (raw_id,station_id,latitude,longitude,publish_time,observe_time,
@@ -66,17 +70,27 @@ def store_weather_observation(conn, raw_id):
                   station.Temperature,station.Temperature_code,station.Humidity,station.Humidity_code,
                   station.WindSpeed,station.WindSpeed_code,station.Pressure,station.Pressure_code,
                   station.RainfallDailyCumulative,station.RainfallDailyCumulative_code))
+        if result.rowcount == 0:
+            unchanged += 1  # 發布時間沒有比較新，DB 沒有寫
     with conn.transaction():
         # 第三關：每站一個 savepoint，DB 擋下的只回滾那一站
-        insert_each(conn, good, upsert, rows, bad)
-        finish_quarantine(conn, "weather", raw_id, rows, bad)  # 超過門檻：外層 transaction 一起回滾
-def ingest_weather(dsn=None):
+        passed = insert_each(conn, good, upsert, rows, bad)  # 沒出錯的站數，包含沒寫的
+        finish_quarantine(conn, "weather", raw_id, rows, bad, run_id)  # 超過門檻：外層 transaction 一起回滾
+    inserted = passed - unchanged
+    return inserted, unchanged, len(bad)
+
+def ingest_weather(dsn=None, slot_time=None, retry_count=0):
+    """ slot_time 是這一輪的時間，DAG 會傳；手動跑沒給就用現在 """
     if dsn is None:
         dsn = get_env_variable("YOUBIKE_DATABASE_URL")
-    body = extract_weather()
+    if slot_time is None:
+        slot_time = DateTime.now(timezone.utc)
     with psycopg.connect(dsn,autocommit = True) as conn:
-        id = store_raw(body,conn)
-        store_weather_observation(conn,id)
+        # 下載也包在裡面：下載失敗才會留下失敗紀錄
+        with record_run(conn, "weather", slot_time, retry_count) as run:
+            body = extract_weather()
+            id = store_raw(body,conn)
+            run.inserted, run.skipped, run.rejected = store_weather_observation(conn, id, run.run_id)
     return id
 
 def replay_weather(raw_id):

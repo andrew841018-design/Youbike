@@ -88,7 +88,8 @@ def extract_youbike(retry_count=0,url="https://tcgbusfs.blob.core.windows.net/do
     batch_id = str(uuid.uuid4())
     budget_second = 30
     size_limit = 5*1024*1024
-    finish_sql_cmd = "UPDATE run_status SET status = %s, finished_at = now(), duration = now() - started_at,inserted_count = %s, skipped_count = %s, rejected_count = %s, retry_count = %s WHERE run_id = %s"
+    # error_code 清成 NULL：跑太久被 close_stale_runs 補記成 failed、之後才跑完的，不會留下「成功＋中斷原因」
+    finish_sql_cmd = "UPDATE run_status SET status = %s, error_code = NULL, finished_at = now(), duration = now() - started_at,inserted_count = %s, skipped_count = %s, rejected_count = %s, retry_count = %s WHERE run_id = %s"
     fail_sql_cmd = "UPDATE run_status SET status = %s, finished_at = now(), duration = now() - started_at, error_code = %s, inserted_count = %s, skipped_count = %s, retry_count = %s WHERE run_id = %s"
     with psycopg.connect(get_env_variable("YOUBIKE_DATABASE_URL"), autocommit=True) as conn:
         run_id = None
@@ -129,9 +130,15 @@ def extract_youbike(retry_count=0,url="https://tcgbusfs.blob.core.windows.net/do
                     logger = logging.getLogger(__name__)
                     logger.warning(f"Failed to release advisory lock for slot {slot_key}.")
                     raise RuntimeError(f"Failed to release advisory lock for slot {slot_key}")
-        except Exception as error:
+        except BaseException as error:
+            # 手動跑按 Ctrl-C、任務設了 execution_timeout 而逾時，丟的都不是 Exception，用 BaseException 才接得到
             if run_id is not None:
-                conn.execute(fail_sql_cmd, ("failed", str(error), inserted_count, skipped_count, int(retry_count), run_id))
+                try:
+                    conn.execute(fail_sql_cmd, ("failed", str(error), inserted_count, skipped_count, int(retry_count), run_id))
+                except psycopg.Error:
+                    # 連線已經斷了，失敗紀錄寫不進去：只記 log，外面要看到的是原本的錯誤
+                    logger = logging.getLogger(__name__)
+                    logger.exception("run_id=%s 的失敗紀錄寫不進 run_status", run_id)
             raise error
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

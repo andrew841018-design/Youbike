@@ -63,6 +63,8 @@ def delete_year(conn):
     # 先刪 calendar_day（2099 那幾份檔寫進去的日子），再刪 calendar（2099 的原始檔）：calendar_day.raw_id 指向 calendar.id
     conn.execute("delete from calendar_day where raw_id = any(%s)", (ids,))
     conn.execute("delete from calendar where year = %s", (YEAR,))
+    # ingest_calendar 每跑一次記一筆 run_status，slot_time 就是 RUN_TIME
+    conn.execute("delete from run_status where source = 'calendar' and slot_time = %s", (RUN_TIME,))
     # 一定要 commit：ingest_calendar 用自己的連線寫入，沒 commit 的刪除它看不到，而且那些列被鎖住，它寫同一筆時會一直等；
     # test_conn 最後的 rollback 也會把沒 commit 的刪除復原
     conn.commit()
@@ -82,6 +84,12 @@ def calendar_day_ids(conn):
         " where local_date >= %s and local_date < %s order by local_date",
         (date(YEAR, 1, 1), date(YEAR + 1, 1, 1))).fetchall()
 
+def calendar_runs(conn):
+    # 2099 這幾次執行的紀錄，舊的在前：(狀態, 錯誤, 寫進去的天數, 沒寫的天數)
+    return conn.execute(
+        "select status, error_code, inserted_count, skipped_count from run_status"
+        " where source = 'calendar' and slot_time = %s order by started_at", (RUN_TIME,)).fetchall()
+
 def test_same_version_replay_fills_missing_days(test_conn, monkeypatch, clean_year):
     # 同版重播：原始檔已經 commit，寫日子時當掉；同一份檔再跑，缺的日子要補齊，已經齊了就不動
     use_fake_calendar(monkeypatch, CALENDAR_V1)
@@ -92,7 +100,7 @@ def test_same_version_replay_fills_missing_days(test_conn, monkeypatch, clean_ye
         calls.append(raw_id)
         if len(calls) == 1:
             raise RuntimeError("simulated crash")  # 第一次：一天都還沒寫就當掉
-        real_store_calendar_day(conn, raw_id)      # 之後：照原本的做
+        return real_store_calendar_day(conn, raw_id)  # 之後：照原本的做
 
     monkeypatch.setattr(office_calendar, "store_calendar_day", crash_first_time)
 
@@ -112,6 +120,12 @@ def test_same_version_replay_fills_missing_days(test_conn, monkeypatch, clean_ye
 
     office_calendar.ingest_calendar(RUN_TIME)    # 已經齊了，再跑一次
     assert calendar_day_ids(test_conn) == raw  # 每一列都沒變，連 ingested_at 都一樣
+    # 三次執行都有紀錄：當掉那次是 failed；補齊那次寫 3 天；已經齊了那次 3 天都沒寫
+    assert calendar_runs(test_conn) == [
+        ("failed", "simulated crash", 0, 0),
+        ("succeeded", None, 3, 0),
+        ("succeeded", None, 0, 3),
+    ]
 
 def test_new_version_replaces_old_days(test_conn, monkeypatch, clean_year):
     # 來源修訂：同一年換成新的一份檔，新版本取代舊版本

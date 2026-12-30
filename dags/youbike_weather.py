@@ -31,6 +31,10 @@ with DAG(
     fetch = PythonOperator(
         task_id="scrape_weather",
         python_callable=ingest_weather,
+        op_kwargs={
+            "slot_time": "{{ data_interval_end }}",
+            "retry_count": "{{ti.try_number-1}}",
+        },
         retries=4,
         retry_delay=60,  # Retry after 60 seconds
         retry_exponential_backoff=True,  # Exponential backoff for retries

@@ -26,7 +26,7 @@ with DAG(
     schedule="*/30 * * * *",
     start_date=DateTime(2023, 1, 1, tzinfo=timezone.utc),
     catchup=False,
-    max_active_runs=1,
+    max_active_runs=4,  # 前一輪的 dbt 還沒跑完，下一格擷取也能開始：即時資料過了 30 分鐘就抓不到
 ) as dag:
     fetch = PythonOperator(
         task_id="scrape_youbike_realtime",
@@ -35,6 +35,7 @@ with DAG(
             "retry_count":"{{ti.try_number-1}}",
             "slot_time": "{{ data_interval_end }}",
         },
+        priority_weight=10,  # 執行名額滿的時候先跑擷取：新鮮度那三支串在一起，預設的優先序會比擷取高
         retries=4,
         retry_delay=60,  # Retry after 60 seconds
         retry_exponential_backoff=True,  # Exponential backoff for retries
@@ -43,6 +44,7 @@ with DAG(
     )
     build = BashOperator(
         task_id="dbt_build",
+        max_active_tis_per_dag=1,  # dbt 一次只跑一個，其他輪的排隊等
         bash_command=(
             f"set -a; . {youbike_root}/.env; set +a; "
             f"{youbike_root}/.venv-dbt/bin/dbt build --target production "

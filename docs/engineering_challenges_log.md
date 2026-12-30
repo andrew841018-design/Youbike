@@ -23,6 +23,7 @@
 - 9. SQL：join 與時間對齊
 - 10. SQL：寫入、key 與版本
 - 11. 壞列隔離（quarantine）
+- 12. 串流與 Kafka 觀念
 
 ## 1. 環境設定與 import
 
@@ -7327,3 +7328,68 @@ def find_bad_row(conn, artifact_id, row_index):
 ```
 
 核對依據：`src/extract/quarantine.py`（12/18 14:06:54 存檔）、`src/extract/youbike.py`（12/16 20:02:49）、`src/extract/weather.py`（12/16 20:08:57）、`src/extract/weather_model.py`（12/17 14:08:28），12/18 讀取。實跑（Youbike/.venv 的 Python，scratchpad 一次性腳本，正式庫唯讀連線）：`ops.quarantine_records` 目前 0 筆，沒有真實壞站可以對；用專案的 `partition_rows`＋`YoubikeStations` 跑 6 站合成資料（第 1、3 站 `Quantity` 壞，第 2、4 站站號重複），`bad` 的 `row_index` 是 1、3、2、4，拿去重新 `loads(body)` 取都和原文相同，`good` 是 0、5；`raw_bytes.body` 型別是 `bytea`；`id = 4271` 的 `body` 陣列長度 1831，它的 batch 在 `response` 有 1831 列；同一份 raw 用 SQL `::jsonb -> 3` 和 Python `loads(body)[3]` 取到的都是站號 `500101004`、內容相同；`src`、`dags` 搜不到 `UPDATE raw_bytes`、`DELETE FROM raw`。錯誤倒序的範例為讀碼推論，沒有另外實跑。程式沒有改、沒跑測試（留到「幫我檢查」）。本筆記不增加驗收完成數。
+
+## 12. 串流與 Kafka 觀念
+
+### 2026-12-24 Kafka 是什麼：用 raw_bytes 和重播來對照
+
+專案沒有用 Kafka，這則只整理觀念，沒有實作過。
+
+#### 主題重點
+
+- 批次：時間到了才去抓一整份。專案每 30 分鐘抓一次，就是批次。
+- 串流：資料一直來，一筆一筆送進 Kafka，處理的程式也一直在讀。
+- Kafka 可以想成一本只能往後加的紀錄簿：送資料的人（producer）往後寫，讀資料的人（consumer）照順序讀，讀過不會把那一筆刪掉。
+
+#### 名詞對照
+
+| Kafka | 專案裡最像的東西 | 差在哪裡 |
+|---|---|---|
+| topic：同一類訊息放在一起 | `raw_bytes` 表 | topic 通常設保存期限，過期就刪，不管有沒有人讀過；`raw_bytes` 沒有設期限 |
+| offset：訊息在紀錄簿裡的位置 | 用 `slot_time` 判斷哪一格做過 | offset 是每個 partition 各自往上數的編號；讀到哪裡由 consumer 自己提交（commit） |
+| 從舊的 offset 重讀 | 用已存的 raw 重播 | 觀念一樣；但 Kafka 只能重讀還沒過期的訊息 |
+| 同一則訊息可能處理兩次 | 重播時跳過寫過的站，`UNIQUE` 當最後一道 | 觀念一樣：重複處理的結果要和處理一次相同 |
+
+#### 專案裡沒有、要新學的兩個
+
+- **partition**：一個 topic 可以切成好幾份，讓多個程式分工。只保證「同一份裡面」照順序，不保證整個 topic 照順序。要讓同一站照順序，就用站號當 key，同一個 key 會進同一份（partition 數量不變時）。
+- **consumer group**：同一組的 consumer 分著讀，一份 partition 同時只給組裡的一個。partition 有 6 份，開 8 個 consumer，會有 2 個沒事做。
+
+#### 處理到一半當掉：先提交位置還是先處理
+
+| 順序 | 當掉時會怎樣 | 名稱 |
+|---|---|---|
+| 先提交位置，再處理 | 位置已經往後，那幾筆沒處理到：會漏 | at-most-once（最多一次） |
+| 先處理，再提交位置 | 接手的人從舊位置重讀：會重複 | at-least-once（至少一次） |
+
+要不漏也不重複，常用的做法是「先處理再提交」，加上寫入時防重複。下面用咖啡店訂單示範防重複的寫法：
+
+```python
+def handle(conn, message):
+    # order_id 是主鍵：同一則訊息第二次進來，DB 會跳過，不會多一筆
+    conn.execute(
+        "INSERT INTO coffee_orders (order_id, cups) VALUES (%s, %s) ON CONFLICT (order_id) DO NOTHING",
+        (message["order_id"], message["cups"]))
+    conn.commit()             # 先確定資料寫進 DB
+
+
+def run(consumer, conn):
+    for message in consumer:
+        handle(conn, message)
+        consumer.commit()     # 再告訴 Kafka「讀到這裡了」；這行之前當掉，下次會重讀同一則
+```
+
+#### 專案為什麼不用 Kafka
+
+- 官方是一個網址，去抓才有資料，不會主動送過來；專案每 30 分鐘抓一份，一份約 1,800 站。
+- Airflow 排程加 raw 重播已經夠用。多一套 Kafka 要多顧一個服務，卻不會讓資料更新得更快。
+- 什麼情況才值得換：來源會主動一直送（例如每站每秒回報一次），而且好幾個程式要同時讀同一份資料。
+
+#### 自己練的四題
+
+1. 專案為什麼不用 Kafka？
+2. 改成每站每秒回報一次，資料流怎麼改？partition 的 key 用什麼？
+3. 處理到一半當掉，怎麼不漏也不重複？
+4. 資料晚到 10 分鐘，那一小時的統計怎麼辦？（提示：用觀測時間分小時，不用收到的時間；再決定要等多久、晚到的要不要重算）
+
+核對依據：Kafka 官方設計文件的 Message Delivery Semantics（預設至少一次、兩種提交順序的差別）與保存期限的原始碼說明，12/24 查。partition、key 與 consumer 數量的說明是一般觀念，這次沒有逐條對官方文件。專案的部分：`src/extract/youbike.py`、`sql/practice/raw_response.sql` 的 `UNIQUE`，12/24 讀取。範例沒有實跑，`consumer` 是示意，沒有指定套件。程式沒有改。本筆記不增加驗收完成數。

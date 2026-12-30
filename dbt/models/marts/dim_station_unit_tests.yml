@@ -1,0 +1,11 @@
+unit_tests:
+  # 唯一抓得到前綴沒拿掉、或 replace 寫錯成拿掉別的字的地方
+  - name: dim_station_drops_name_prefix
+    model: dim_station
+    given:
+      - input: ref('int_station_latest')
+        rows:
+          - {station_id: "500101001", station_name: "YouBike2.0_捷運科技大樓站", station_area: "大安區", last_ingested_at: "2026-11-20 09:00:40+00"}
+    expect:
+      rows:
+        - {station_id: "500101001", station_name: "捷運科技大樓站", station_area: "大安區", last_ingested_at: "2026-11-20 09:00:40+00"}

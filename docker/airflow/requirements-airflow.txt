@@ -1,0 +1,10 @@
+# Airflow 容器用的套件，跟正式的 .venv-airflow 同版（2026-12-24 核對）。其他相依套件的版本由 Airflow 3.3.2 官方 constraints 決定
+apache-airflow==3.3.2
+apache-airflow-providers-standard==1.19.0
+apache-airflow-providers-postgres==7.0.2
+psycopg[binary]==3.3.5
+requests==2.34.2
+pydantic==2.13.5
+python-dotenv==1.2.3
+# 只有 docker-compose.yml 的 tests 會用到，跟 requirements.txt 同版
+pytest==8.4.2

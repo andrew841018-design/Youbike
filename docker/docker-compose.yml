@@ -1,0 +1,199 @@
+# 整套本機環境：PostgreSQL、Airflow、dbt、Metabase。啟動方式看根目錄的 README.md
+# 所有埠都只開給這台電腦（127.0.0.1），而且跟正式環境的埠不同，兩邊可以同時開著
+name: youbike
+
+# Airflow 的幾個服務共用的設定。&airflow 是取名字，下面寫 <<: *airflow 就是「把這一整塊套進來」
+# ${名稱:?} 是從 docker/.env 讀，沒填就不啟動
+x-airflow: &airflow
+  # 名稱帶專案名：另外開一套來練習重建時，不會蓋掉這一套的映像
+  image: ${COMPOSE_PROJECT_NAME}-airflow:3.3.2
+  environment: &airflow-environment
+    # Airflow 自己的資料庫，跟 YouBike 的資料分開
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_meta_app:${AIRFLOW_META_PASSWORD:?}@postgres:5432/airflow_meta
+    AIRFLOW__CORE__DAGS_FOLDER: /opt/youbike/dags
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__PARALLELISM: "4"
+    # 任務跑完要回報給 api-server。不指定的話會去找自己容器裡的 localhost:8080，那裡沒有人
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?}
+    # 網頁不用登入：埠只開給這台電腦。不設的話 Airflow 會自己產生密碼、印在 log 裡，而且每次重建容器都換一組
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # 程式和 dbt 用的 YouBike 資料庫
+    YOUBIKE_DATABASE_URL: postgresql://youbike_app:${YOUBIKE_APP_PASSWORD:?}@postgres:5432/youbike
+    YOUBIKE_DATABASE_HOST: postgres
+    YOUBIKE_DATABASE_PORT: "5432"
+    YOUBIKE_DATABASE_NAME: youbike
+    YOUBIKE_DATABASE_USER: youbike_app
+    YOUBIKE_DATABASE_PASSWORD: ${YOUBIKE_APP_PASSWORD:?}
+    YOUBIKE_BI_ROLE: bi_reader
+  volumes:
+    - airflow-logs:/opt/airflow/logs
+
+services:
+  postgres:
+    image: postgres:16.13
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?}
+      YOUBIKE_APP_PASSWORD: ${YOUBIKE_APP_PASSWORD:?}
+      AIRFLOW_META_PASSWORD: ${AIRFLOW_META_PASSWORD:?}
+      METABASE_META_PASSWORD: ${METABASE_META_PASSWORD:?}
+      BI_READER_PASSWORD: ${BI_READER_PASSWORD:?}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ../sql/practice:/sql:ro
+    ports:
+      - 127.0.0.1:55433:5432
+    # 平行查詢用共享記憶體交換資料，Docker 預設只給 64 MB，站點歷史一多就會查到一半失敗
+    shm_size: 1gb
+    healthcheck:
+      # 查 init.sql 最後一行有沒有做到（bi_reader 進得去 production_dbt）。只問資料庫有沒有開的話，
+      # 建表建到一半失敗、容器自己重開之後也會是健康的，但裡面少了表
+      test: >-
+        psql --host 127.0.0.1 --username postgres --dbname youbike --tuples-only --no-align
+        --command "select has_schema_privilege('bi_reader', 'production_dbt', 'usage')"
+        | grep --quiet t
+      interval: 5s
+      retries: 24
+      # 上次沒有正常關（斷電、Docker 被強制關掉）的話，要先花時間復原才連得上。這 5 分鐘內連不上不算不健康
+      start_period: 5m
+    restart: unless-stopped
+    # 停的時候給它時間把資料寫完；預設 10 秒就強制關掉，下次開就要復原。剛還原完大量資料時，外接硬碟 1 分鐘寫不完
+    stop_grace_period: 5m
+
+  # 建 Airflow 自己的表，跑完就結束
+  airflow-init:
+    <<: *airflow
+    # 只有這裡建映像，其他服務用建好的這一份。每個服務都寫 build 的話會同時建同一個名字，後建好的會失敗
+    build:
+      context: ..
+      dockerfile: docker/airflow/Dockerfile
+    command: db migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # 先把 dbt 的表都建出來：全新的資料庫直接跑 dbt build，會因為表還不存在而失敗
+  # 只有第一次和還原之後要跑，所以放在 setup：up 不會啟動它，要用 docker compose run --rm dbt-init
+  dbt-init:
+    <<: *airflow
+    profiles: ["setup"]
+    entrypoint: [".venv-dbt/bin/dbt"]
+    command: ["run", "--select", "*", "--target", "production", "--project-dir", "dbt", "--profiles-dir", "dbt"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow-api:
+    <<: *airflow
+    command: api-server
+    ports:
+      - 127.0.0.1:18081:8080
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      retries: 18
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow
+    command: scheduler
+    environment:
+      <<: *airflow-environment
+      # 停止的訊號只送給 scheduler 本身，由它等任務跑完。預設會連正在跑的任務一起送，任務會當場被砍掉
+      DUMB_INIT_SETSID: "0"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8974/health"]
+      interval: 30s
+    depends_on:
+      airflow-api:
+        condition: service_healthy
+    restart: unless-stopped
+    # 停的時候等正在跑的任務收尾；時間到才強制關掉
+    stop_grace_period: 5m
+
+  # 讀 DAG 檔的程序自己一個容器：程序結束會自己重開；卡住的話 docker compose ps 會顯示 unhealthy。
+  # 正式環境是跟別的程序綁在一起跑，2026-12-24 它因為磁碟滿了掛掉，排程照跑，所以沒有人發現
+  airflow-dag-processor:
+    <<: *airflow
+    command: dag-processor
+    healthcheck:
+      # 兩個 $ 是留給容器自己換成它的名字，不是從 docker/.env 讀
+      test: ["CMD-SHELL", "airflow jobs check --job-type DagProcessorJob --hostname $$HOSTNAME"]
+      interval: 60s
+      timeout: 30s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  metabase:
+    image: metabase/metabase:v0.64.14
+    environment:
+      # Metabase 自己的資料庫（帳號、圖表設定），跟 YouBike 的資料分開
+      MB_DB_TYPE: postgres
+      MB_DB_HOST: postgres
+      MB_DB_PORT: "5432"
+      MB_DB_DBNAME: metabase_meta
+      MB_DB_USER: metabase_app
+      MB_DB_PASS: ${METABASE_META_PASSWORD:?}
+      # 不把使用紀錄送給 Metabase 公司
+      MB_ANON_TRACKING_ENABLED: "false"
+    ports:
+      - 127.0.0.1:13000:3000
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:3000/api/health"]
+      interval: 10s
+      retries: 30
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # 建 Metabase 的帳號、連線、圖和儀表板；重跑只會更新，不會多一份。一樣用 docker compose run 跑
+  dashboard-init:
+    image: ${COMPOSE_PROJECT_NAME}-airflow:3.3.2
+    profiles: ["setup"]
+    entrypoint: ["python"]
+    command: ["metabase/setup_dashboard.py"]
+    environment:
+      PYTHONPATH: /opt/youbike
+      METABASE_ADMIN_EMAIL: ${METABASE_ADMIN_EMAIL:?}
+      METABASE_ADMIN_PASSWORD: ${METABASE_ADMIN_PASSWORD:?}
+      BI_READER_PASSWORD: ${BI_READER_PASSWORD:?}
+      # 對帳要從來源表重算，只讀帳號看不到來源表，所以用 youbike_app
+      YOUBIKE_DATABASE_URL: postgresql://youbike_app:${YOUBIKE_APP_PASSWORD:?}@postgres:5432/youbike
+    volumes:
+      - ./metabase:/opt/youbike/metabase:ro
+      - ../sql/dashboard:/opt/youbike/sql/dashboard:ro
+    depends_on:
+      metabase:
+        condition: service_healthy
+
+  # 在這套環境裡跑 pytest，用另一個資料庫 youbike_test，不會動到 youbike。用 docker compose run 跑
+  tests:
+    <<: *airflow
+    profiles: ["setup"]
+    entrypoint: ["python", "-m", "pytest"]
+    # test_dag_wiring.py 要用專案裡的 .venv-airflow，這裡沒有；DAG 有沒有載進來看 Airflow 網頁就知道
+    command: ["tests/unit", "-q", "-p", "no:cacheprovider", "--ignore", "tests/unit/test_dag_wiring.py"]
+    environment:
+      YOUBIKE_TEST_DATABASE_URL: postgresql://youbike_app:${YOUBIKE_APP_PASSWORD:?}@postgres:5432/youbike_test
+      YOUBIKE_TEST_DATABASE_HOST: postgres
+      YOUBIKE_TEST_DATABASE_PORT: "5432"
+      YOUBIKE_TEST_DATABASE_NAME: youbike_test
+      YOUBIKE_TEST_DATABASE_USER: youbike_app
+      YOUBIKE_TEST_DATABASE_PASSWORD: ${YOUBIKE_APP_PASSWORD:?}
+    volumes:
+      - ../tests:/opt/youbike/tests:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  airflow-logs:

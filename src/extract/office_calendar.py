@@ -6,6 +6,7 @@ import io
 from datetime import datetime as Datetime
 from zoneinfo import ZoneInfo
 from src.extract.office_calendar_model import Office_Calendar
+from src.run_status import record_run
 
 # 每年的行政機關辦公日曆 CSV 網址（data.gov.tw 資料集 14718 的檔案清單）；網址沒有規則可以從年份推出來，只能查表
 calendar_url = {
@@ -34,7 +35,7 @@ def store_raw(body, year, conn):
         id = row[0]
     return id
 
-def ingest_calendar(year,dsn=None):
+def ingest_calendar(year,dsn=None,retry_count=0):
     date = Datetime.fromisoformat(year)
     date_taipei = date.astimezone(ZoneInfo("Asia/Taipei"))
     year = date_taipei.year
@@ -44,13 +45,18 @@ def ingest_calendar(year,dsn=None):
     years = [year]
     if year + 1 in calendar_url:
         years.append(year + 1)
-    for y in years:
-        body = extract_calendar(y)
-        with psycopg.connect(dsn,autocommit = True) as conn:
-            raw_id = store_raw(body,y,conn)
-            store_calendar_day(conn,raw_id)
+    with psycopg.connect(dsn,autocommit = True) as conn:
+        # 這一輪抓的每一年都算在同一筆執行紀錄；slot_time 用 DAG 傳進來的時間
+        with record_run(conn, "calendar", date_taipei, retry_count) as run:
+            for y in years:
+                body = extract_calendar(y)
+                raw_id = store_raw(body,y,conn)
+                inserted, skipped = store_calendar_day(conn,raw_id)
+                run.inserted += inserted
+                run.skipped += skipped
 
 def store_calendar_day(conn, raw_id):
+    """ 回傳兩個數字：寫進去的天數、已經是最新所以沒寫的天數 """
     raw = conn.execute("select body,year from calendar where id= %s",(raw_id,)).fetchone()
     if raw is None:
         raise ValueError(f"找不到 id={raw_id} 的 calendar 原始資料")
@@ -60,9 +66,11 @@ def store_calendar_day(conn, raw_id):
     # 整份先過模型：任何一列不合格就丟例外，一列都不存
     r = Office_Calendar(year=year, days=rows)
     # 整份在同一個交易：中途出錯就全部不存；同一天已經有了，只有這次的 raw_id 比較新（官方修訂版）才更新
+    inserted = 0
+    skipped = 0
     with conn.transaction():
         for day in r.days:
-            conn.execute(
+            result = conn.execute(
             """
             INSERT INTO calendar_day (raw_id,local_date,is_day_off,note)
             VALUES (%s,%s,%s,%s)
@@ -73,6 +81,11 @@ def store_calendar_day(conn, raw_id):
             ingested_at = now()
             WHERE excluded.raw_id > calendar_day.raw_id
             """, (raw_id, day.local_date,day.is_day_off, day.note))
+            if result.rowcount == 0:
+                skipped += 1
+            else:
+                inserted += 1
+    return inserted, skipped
 
 if __name__ == "__main__":
     dsn = get_env_variable("YOUBIKE_TEST_DATABASE_URL")

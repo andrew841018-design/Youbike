@@ -24,12 +24,9 @@ def test_error_source(fake_table):
     conn = fake_table
     env = {** os.environ,** dotenv_values("Youbike/.env")}
     #build dbt
-    check = conn.execute("select to_regclass(%s)",("test_dbt.mart_station_hourly",)).fetchone()
-    if check[0] is None:# no mart
-        result_1 = run_dbt("run")
-        result_1 = run_dbt("build")
-    else:
-        result_1 = run_dbt("build")
+    # 先整張重建：mart 是增量的，別的測試清掉 response 之後，舊的列還會留著，對帳就會失敗
+    run_dbt("run", "--full-refresh")
+    result_1 = run_dbt("build")
     assert result_1.returncode == 0
     #record mart info before
     row = conn.execute("select count(*),max(last_ingested_at) from test_dbt.mart_station_hourly").fetchone()

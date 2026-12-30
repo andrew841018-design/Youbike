@@ -1,0 +1,10 @@
+models:
+  - name: dim_station
+    description: "一個 YouBike 站一列。其他 mart 只有站號，要顯示站名、行政區時用 station_id 接這張。"
+    columns:
+      - name: station_id
+      - name: station_name
+        description: "官方站名，拿掉每一站都有的開頭 YouBike2.0_。"
+      - name: station_area
+      - name: last_ingested_at
+        description: "這個名字來自哪一次載入的資料。模型只看比這一欄最大值更晚載入的資料，找出哪幾站要更新。"

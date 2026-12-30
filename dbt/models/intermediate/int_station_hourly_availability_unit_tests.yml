@@ -1,17 +1,47 @@
 unit_tests:
   - name: test_int_station_hourly_availability_unit_tests
     model: int_station_hourly_availability
+    # 第一次建表（全量）：所有小時都算
+    overrides:
+      macros:
+        is_incremental: false
     given:
       - input: ref('stg_youbike_snapshot')
         rows:
-          - {station_id: "500101001", slot_time: "2026-11-13 09:00:00+00", available_rent_bikes: 3, available_return_bikes: 7, ingested_at: "2026-11-13 10:15:00+00"}
-          - {station_id: "500101001", slot_time: "2026-11-13 09:30:00+00", available_rent_bikes: 6, available_return_bikes: 4, ingested_at: "2026-11-13 09:30:40+00"}
-          - {station_id: "500101001", slot_time: "2026-11-13 10:00:00+00", available_rent_bikes: 2, available_return_bikes: 8, ingested_at: "2026-11-13 10:00:40+00"}
-          - {station_id: "500101002", slot_time: "2026-11-13 09:00:00+00", available_rent_bikes: 10, available_return_bikes: 0, ingested_at: null}
-          - {station_id: "500101002", slot_time: "2026-11-13 18:30:00+08", available_rent_bikes: 5, available_return_bikes: 5, ingested_at: "2026-11-13 18:30:40+08"}
+          - {station_id: "500101001", slot_time: "2026-11-13 09:00:00+00", available_rent_bikes: 3, available_return_bikes: 7, station_active: "1", ingested_at: "2026-11-13 10:15:00+00"}
+          - {station_id: "500101001", slot_time: "2026-11-13 09:30:00+00", available_rent_bikes: 6, available_return_bikes: 4, station_active: "0", ingested_at: "2026-11-13 09:30:40+00"}
+          - {station_id: "500101001", slot_time: "2026-11-13 10:00:00+00", available_rent_bikes: 2, available_return_bikes: 8, station_active: "1", ingested_at: "2026-11-13 10:00:40+00"}
+          - {station_id: "500101002", slot_time: "2026-11-13 09:00:00+00", available_rent_bikes: 10, available_return_bikes: 0, station_active: "1", ingested_at: null}
+          - {station_id: "500101002", slot_time: "2026-11-13 18:30:00+08", available_rent_bikes: 5, available_return_bikes: 5, station_active: "1", ingested_at: "2026-11-13 18:30:40+08"}
     expect:
       rows:
-        - {station_id: "500101001", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 3, max_rent_bikes: 6, avg_rent_bikes: 4.5, min_return_bikes: 4, max_return_bikes: 7, avg_return_bikes: 5.5, last_ingested_at: "2026-11-13 10:15:00+00"}
-        - {station_id: "500101001", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 2, max_rent_bikes: 2, avg_rent_bikes: 2, min_return_bikes: 8, max_return_bikes: 8, avg_return_bikes: 8, last_ingested_at: "2026-11-13 10:00:40+00"}
-        - {station_id: "500101002", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 10, max_rent_bikes: 10, avg_rent_bikes: 10, min_return_bikes: 0, max_return_bikes: 0, avg_return_bikes: 0, last_ingested_at: null}
-        - {station_id: "500101002", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 5, max_rent_bikes: 5, avg_rent_bikes: 5, min_return_bikes: 5, max_return_bikes: 5, avg_return_bikes: 5, last_ingested_at: "2026-11-13 10:30:40+00"}
+        - {station_id: "500101001", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 3, min_return_bikes: 4, was_closed: true, last_ingested_at: "2026-11-13 10:15:00+00"}
+        - {station_id: "500101001", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 2, min_return_bikes: 8, was_closed: false, last_ingested_at: "2026-11-13 10:00:40+00"}
+        - {station_id: "500101002", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 10, min_return_bikes: 0, was_closed: false, last_ingested_at: null}
+        - {station_id: "500101002", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 5, min_return_bikes: 5, was_closed: false, last_ingested_at: "2026-11-13 10:30:40+00"}
+
+  # 增量：只重算有新資料的小時，整個小時重算。
+  # this 最新的 last_ingested_at 是 10:00:40，往回 1 小時從 09:00:40 起算有新資料：09 點（10:15 晚到、09:30:40）和 10 點。
+  # - 1 號站 09 點：晚到的 09:00 那筆要跟 09:30 那筆一起重算；只算新列的話 min／avg 會錯
+  # - 2 號站 08 點：08:00:40 進來，比起算點早，不該出現在這輪的結果
+  - name: incremental_recomputes_changed_hours
+    model: int_station_hourly_availability
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: ref('stg_youbike_snapshot')
+        rows:
+          - {station_id: "500101001", slot_time: "2026-11-13 09:00:00+00", available_rent_bikes: 3, available_return_bikes: 7, station_active: "1", ingested_at: "2026-11-13 10:15:00+00"}
+          - {station_id: "500101001", slot_time: "2026-11-13 09:30:00+00", available_rent_bikes: 6, available_return_bikes: 4, station_active: "1", ingested_at: "2026-11-13 09:30:40+00"}
+          - {station_id: "500101001", slot_time: "2026-11-13 10:00:00+00", available_rent_bikes: 2, available_return_bikes: 8, station_active: "1", ingested_at: "2026-11-13 10:00:40+00"}
+          - {station_id: "500101002", slot_time: "2026-11-13 08:00:00+00", available_rent_bikes: 5, available_return_bikes: 5, station_active: "1", ingested_at: "2026-11-13 08:00:40+00"}
+      - input: this
+        rows:
+          - {station_id: "500101001", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 6, min_return_bikes: 4, was_closed: false, last_ingested_at: "2026-11-13 09:30:40+00"}
+          - {station_id: "500101001", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 2, min_return_bikes: 8, was_closed: false, last_ingested_at: "2026-11-13 10:00:40+00"}
+          - {station_id: "500101002", slot_hour: "2026-11-13 08:00:00+00", min_rent_bikes: 5, min_return_bikes: 5, was_closed: false, last_ingested_at: "2026-11-13 08:00:40+00"}
+    expect:
+      rows:
+        - {station_id: "500101001", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 3, min_return_bikes: 4, was_closed: false, last_ingested_at: "2026-11-13 10:15:00+00"}
+        - {station_id: "500101001", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 2, min_return_bikes: 8, was_closed: false, last_ingested_at: "2026-11-13 10:00:40+00"}
