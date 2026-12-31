@@ -12,8 +12,16 @@ models:
         data_type: timestamptz
       - name: min_rent_bikes
         data_type: integer
+      - name: max_rent_bikes
+        data_type: integer
+      - name: avg_rent_bikes
+        data_type: float
       - name: min_return_bikes
         data_type: integer
+      - name: max_return_bikes
+        data_type: integer
+      - name: avg_return_bikes
+        data_type: float
       - name: was_closed
         data_type: boolean
         description: "這個小時裡官方有標過停用（station_active 是 0）。停用的站車和空位多半都是 0，算借不到、還不了的時候要排除。"

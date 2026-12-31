@@ -9,11 +9,10 @@ CREATE TABLE raw_bytes (
     UNIQUE(batch_id, slot_time)
 );
 CREATE TABLE response (
-    id SERIAL PRIMARY KEY,
     batch_id UUID NOT NULL,
     station_id TEXT NOT NULL CHECK(btrim(station_id) <> ''),
     foreign key (batch_id, slot_time) references raw_bytes (batch_id, slot_time),
-    UNIQUE(station_id, slot_time),
+    PRIMARY KEY(station_id, slot_time),
     station_name TEXT NOT NULL CHECK(btrim(station_name) <> ''),
     station_area TEXT NOT NULL CHECK(btrim(station_area) <> ''),
     latitude DOUBLE PRECISION NOT NULL CHECK(latitude >= -90 AND latitude <= 90),
@@ -39,8 +38,6 @@ CREATE TABLE run_status (
     status TEXT CHECK(status in ('missing','running','succeeded','failed')) NOT NULL,
     started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at TIMESTAMPTZ,
-    duration INTERVAL,
-    retry_count INTEGER CHECK(retry_count >= 0) NOT NULL DEFAULT 0,
     error_code TEXT,
     inserted_count INTEGER CHECK(inserted_count >= 0) DEFAULT 0,
     skipped_count INTEGER CHECK(skipped_count >= 0) DEFAULT 0,
@@ -52,6 +49,8 @@ CREATE TABLE weather (
     id SERIAL PRIMARY KEY,
     body BYTEA NOT NULL,
     ingested_at TIMESTAMPTZ NOT NULL default now()
+    -- 正式庫例外（2026-12-31）：id 650 那份 raw 存進來時這欄被刪掉了，不知道何時抓到，照「不知道就留 NULL」留 NULL；
+    -- 所以正式庫是 CHECK (ingested_at IS NOT NULL) NOT VALID（舊列不驗、新增與更新要有值），新建的庫照這裡 NOT NULL
 );
 CREATE TABLE weather_observation (
     raw_id INTEGER NOT NULL REFERENCES weather (id),

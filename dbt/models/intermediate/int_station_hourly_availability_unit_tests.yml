@@ -15,10 +15,10 @@ unit_tests:
           - {station_id: "500101002", slot_time: "2026-11-13 18:30:00+08", available_rent_bikes: 5, available_return_bikes: 5, station_active: "1", ingested_at: "2026-11-13 18:30:40+08"}
     expect:
       rows:
-        - {station_id: "500101001", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 3, min_return_bikes: 4, was_closed: true, last_ingested_at: "2026-11-13 10:15:00+00"}
-        - {station_id: "500101001", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 2, min_return_bikes: 8, was_closed: false, last_ingested_at: "2026-11-13 10:00:40+00"}
-        - {station_id: "500101002", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 10, min_return_bikes: 0, was_closed: false, last_ingested_at: null}
-        - {station_id: "500101002", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 5, min_return_bikes: 5, was_closed: false, last_ingested_at: "2026-11-13 10:30:40+00"}
+        - {station_id: "500101001", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 3, max_rent_bikes: 6, avg_rent_bikes: 4.5, min_return_bikes: 4, max_return_bikes: 7, avg_return_bikes: 5.5, was_closed: true, last_ingested_at: "2026-11-13 10:15:00+00"}
+        - {station_id: "500101001", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 2, max_rent_bikes: 2, avg_rent_bikes: 2, min_return_bikes: 8, max_return_bikes: 8, avg_return_bikes: 8, was_closed: false, last_ingested_at: "2026-11-13 10:00:40+00"}
+        - {station_id: "500101002", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 10, max_rent_bikes: 10, avg_rent_bikes: 10, min_return_bikes: 0, max_return_bikes: 0, avg_return_bikes: 0, was_closed: false, last_ingested_at: null}
+        - {station_id: "500101002", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 5, max_rent_bikes: 5, avg_rent_bikes: 5, min_return_bikes: 5, max_return_bikes: 5, avg_return_bikes: 5, was_closed: false, last_ingested_at: "2026-11-13 10:30:40+00"}
 
   # 增量：只重算有新資料的小時，整個小時重算。
   # this 最新的 last_ingested_at 是 10:00:40，往回 1 小時從 09:00:40 起算有新資料：09 點（10:15 晚到、09:30:40）和 10 點。
@@ -38,10 +38,10 @@ unit_tests:
           - {station_id: "500101002", slot_time: "2026-11-13 08:00:00+00", available_rent_bikes: 5, available_return_bikes: 5, station_active: "1", ingested_at: "2026-11-13 08:00:40+00"}
       - input: this
         rows:
-          - {station_id: "500101001", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 6, min_return_bikes: 4, was_closed: false, last_ingested_at: "2026-11-13 09:30:40+00"}
-          - {station_id: "500101001", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 2, min_return_bikes: 8, was_closed: false, last_ingested_at: "2026-11-13 10:00:40+00"}
-          - {station_id: "500101002", slot_hour: "2026-11-13 08:00:00+00", min_rent_bikes: 5, min_return_bikes: 5, was_closed: false, last_ingested_at: "2026-11-13 08:00:40+00"}
+          - {station_id: "500101001", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 6, max_rent_bikes: 6, avg_rent_bikes: 6, min_return_bikes: 4, max_return_bikes: 4, avg_return_bikes: 4, was_closed: false, last_ingested_at: "2026-11-13 09:30:40+00"}
+          - {station_id: "500101001", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 2, max_rent_bikes: 2, avg_rent_bikes: 2, min_return_bikes: 8, max_return_bikes: 8, avg_return_bikes: 8, was_closed: false, last_ingested_at: "2026-11-13 10:00:40+00"}
+          - {station_id: "500101002", slot_hour: "2026-11-13 08:00:00+00", min_rent_bikes: 5, max_rent_bikes: 5, avg_rent_bikes: 5, min_return_bikes: 5, max_return_bikes: 5, avg_return_bikes: 5, was_closed: false, last_ingested_at: "2026-11-13 08:00:40+00"}
     expect:
       rows:
-        - {station_id: "500101001", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 3, min_return_bikes: 4, was_closed: false, last_ingested_at: "2026-11-13 10:15:00+00"}
-        - {station_id: "500101001", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 2, min_return_bikes: 8, was_closed: false, last_ingested_at: "2026-11-13 10:00:40+00"}
+        - {station_id: "500101001", slot_hour: "2026-11-13 09:00:00+00", min_rent_bikes: 3, max_rent_bikes: 6, avg_rent_bikes: 4.5, min_return_bikes: 4, max_return_bikes: 7, avg_return_bikes: 5.5, was_closed: false, last_ingested_at: "2026-11-13 10:15:00+00"}
+        - {station_id: "500101001", slot_hour: "2026-11-13 10:00:00+00", min_rent_bikes: 2, max_rent_bikes: 2, avg_rent_bikes: 2, min_return_bikes: 8, max_return_bikes: 8, avg_return_bikes: 8, was_closed: false, last_ingested_at: "2026-11-13 10:00:40+00"}

@@ -12,7 +12,11 @@ unit_tests:
               station_id: "500101001",
               slot_hour: "2026-11-13 09:00:00+00",
               min_rent_bikes: 3,
+              max_rent_bikes: 6,
+              avg_rent_bikes: 4.5,
               min_return_bikes: 4,
+              max_return_bikes: 7,
+              avg_return_bikes: 5.5,
               last_ingested_at: "2026-11-13 10:15:00+00",
             }
           # 1 號站 10 點：沒有新樣本，last_ingested_at 還是 10:00:40
@@ -20,7 +24,11 @@ unit_tests:
               station_id: "500101001",
               slot_hour: "2026-11-13 10:00:00+00",
               min_rent_bikes: 2,
+              max_rent_bikes: 2,
+              avg_rent_bikes: 2,
               min_return_bikes: 8,
+              max_return_bikes: 8,
+              avg_return_bikes: 8,
               last_ingested_at: "2026-11-13 10:00:40+00",
             }
           # 2 號站 09 點：舊資料，ingested_at 是 NULL
@@ -28,7 +36,11 @@ unit_tests:
               station_id: "500101002",
               slot_hour: "2026-11-13 09:00:00+00",
               min_rent_bikes: 10,
+              max_rent_bikes: 10,
+              avg_rent_bikes: 10,
               min_return_bikes: 0,
+              max_return_bikes: 0,
+              avg_return_bikes: 0,
               last_ingested_at: null,
             }
           # 3 號站 09 點：10:00:20 就開始寫、比 10 點那格晚 commit，上次 mart 跑的時候還看不到；比 watermark 早 20 秒
@@ -36,7 +48,11 @@ unit_tests:
               station_id: "500101003",
               slot_hour: "2026-11-13 09:00:00+00",
               min_rent_bikes: 1,
+              max_rent_bikes: 1,
+              avg_rent_bikes: 1,
               min_return_bikes: 9,
+              max_return_bikes: 9,
+              avg_return_bikes: 9,
               last_ingested_at: "2026-11-13 10:00:20+00",
             }
       # this：上次 mart 跑完時表裡的樣子（大約 10:05 跑的）。watermark = 這裡最大的 last_ingested_at = 10:00:40
@@ -47,7 +63,11 @@ unit_tests:
               station_id: "500101001",
               slot_hour: "2026-11-13 09:00:00+00",
               min_rent_bikes: 6,
+              max_rent_bikes: 6,
+              avg_rent_bikes: 6,
               min_return_bikes: 4,
+              max_return_bikes: 4,
+              avg_return_bikes: 4,
               last_ingested_at: "2026-11-13 09:30:40+00",
             }
           # 1 號站 10 點：當時最新的一筆，也就是 watermark
@@ -55,7 +75,11 @@ unit_tests:
               station_id: "500101001",
               slot_hour: "2026-11-13 10:00:00+00",
               min_rent_bikes: 2,
+              max_rent_bikes: 2,
+              avg_rent_bikes: 2,
               min_return_bikes: 8,
+              max_return_bikes: 8,
+              avg_return_bikes: 8,
               last_ingested_at: "2026-11-13 10:00:40+00",
             }
           # 2 號站 09 點：舊資料，ingested_at 是 NULL
@@ -63,7 +87,11 @@ unit_tests:
               station_id: "500101002",
               slot_hour: "2026-11-13 09:00:00+00",
               min_rent_bikes: 10,
+              max_rent_bikes: 10,
+              avg_rent_bikes: 10,
               min_return_bikes: 0,
+              max_return_bikes: 0,
+              avg_return_bikes: 0,
               last_ingested_at: null,
             }
     expect:
@@ -73,7 +101,11 @@ unit_tests:
             station_id: "500101001",
             slot_hour: "2026-11-13 09:00:00+00",
             min_rent_bikes: 3,
+            max_rent_bikes: 6,
+            avg_rent_bikes: 4.5,
             min_return_bikes: 4,
+            max_return_bikes: 7,
+            avg_return_bikes: 5.5,
             last_ingested_at: "2026-11-13 10:15:00+00",
           }
         # 1 號站 10 點：last_ingested_at 在往回多撈的 1 小時內，會再選一次，值不變
@@ -81,7 +113,11 @@ unit_tests:
             station_id: "500101001",
             slot_hour: "2026-11-13 10:00:00+00",
             min_rent_bikes: 2,
+            max_rent_bikes: 2,
+            avg_rent_bikes: 2,
             min_return_bikes: 8,
+            max_return_bikes: 8,
+            avg_return_bikes: 8,
             last_ingested_at: "2026-11-13 10:00:40+00",
           }
         # 3 號站 09 點：上次漏掉的，往回多撈 1 小時才補得到
@@ -89,7 +125,11 @@ unit_tests:
             station_id: "500101003",
             slot_hour: "2026-11-13 09:00:00+00",
             min_rent_bikes: 1,
+            max_rent_bikes: 1,
+            avg_rent_bikes: 1,
             min_return_bikes: 9,
+            max_return_bikes: 9,
+            avg_return_bikes: 9,
             last_ingested_at: "2026-11-13 10:00:20+00",
           }
 

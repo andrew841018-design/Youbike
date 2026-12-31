@@ -14,7 +14,8 @@ with watermark as (
     from {{this}}
 )
 {% endif %}
-Select station_id,slot_hour,min_rent_bikes,min_return_bikes,was_closed,last_ingested_at
+Select station_id,slot_hour,min_rent_bikes,max_rent_bikes,avg_rent_bikes,
+    min_return_bikes,max_return_bikes,avg_return_bikes,was_closed,last_ingested_at
 from {{ref('int_station_hourly_availability')}}
 {% if is_incremental() %}
 -- 用 int 的 last_ingested_at 索引，只讀這幾輪改過的列

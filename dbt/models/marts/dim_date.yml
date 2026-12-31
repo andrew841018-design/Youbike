@@ -6,3 +6,5 @@ models:
         data_tests:
           - unique
           - not_null
+      - name: note
+        description: "官方備註（例：國慶日、補假、補行上班），那天沒有備註是 NULL。"

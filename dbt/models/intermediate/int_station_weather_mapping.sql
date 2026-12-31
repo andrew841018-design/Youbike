@@ -20,7 +20,7 @@ pair_with_end_time as (
     select *,lead(start_time) over (partition by station_id order by start_time) as end_time
     from pair
 )
-select r.station_id, r.latitude, r.longitude,
+select r.station_id,
        r.start_time as start_time,
        r.end_time as end_time,
        n.weather_station_id

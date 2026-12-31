@@ -1,0 +1,28 @@
+unit_tests:
+  # 一個 test：四種日子，weekday（ISO 1–7）、is_weekend、is_workday 各自判斷，不互相代替；note 原樣帶過來。
+  # 定案（2026-12-07 Andrew「照建議」）：is_weekend＝週六、週日；is_workday＝不放假（含補班的週六），跟週末分開判斷。
+  #   2026-12-08 Andrew「拿掉」dim_date 的 is_holiday、holiday_name（這個專案沒有地方用到），expect 跟著拿掉這兩欄。
+  # is_workday 怎麼從是否放假算出來，在 int_calendar_day_unit_tests 測；這裡 given 直接給 int_calendar_day 的 is_workday，
+  # 測的是 dim_date 有沒有把 is_workday 原樣帶過來、weekday／is_weekend 有沒有只看日期。
+  #
+  # 每筆在抓什麼錯：
+  # - 2026-03-07 一般週六（放假、沒備註）：唯一一筆 note 是 NULL；note 寫成空字串或拿別欄代替會對不上
+  # - 2026-10-09 週五補假：唯一一筆平日；is_weekend 寫錯成一律 true 也只有這筆抓得到
+  # - 2026-10-25 週日國定假日：唯一一筆週日；weekday 用 dow（週日是 0）而不是 isodow（週日是 7）會對不上
+  # - 2025-02-08 週六補行上班（真資料：114 年辦公日曆這天是 六、0、補行上班；2026、2027 兩年都沒有補班，所以只能用 fixture）：
+  #   唯一一筆「週末而且上班」；is_workday 寫成「不是週末」會變 false，is_weekend 寫成「不上班」會變 false
+  - name: day_flags_kept_apart
+    model: dim_date
+    given:
+      - input: ref('int_calendar_day')
+        rows:
+          - {local_date: "2026-03-07", is_workday: false, note: null}
+          - {local_date: "2026-10-09", is_workday: false, note: "補假"}
+          - {local_date: "2026-10-25", is_workday: false, note: "臺灣光復暨金門古寧頭大捷紀念日"}
+          - {local_date: "2025-02-08", is_workday: true, note: "補行上班"}
+    expect:
+      rows:
+        - {local_date: "2026-03-07", weekday: 6, is_weekend: true, is_workday: false, year: 2026, month: 3, quarter: 1, note: null}
+        - {local_date: "2026-10-09", weekday: 5, is_weekend: false, is_workday: false, year: 2026, month: 10, quarter: 4, note: "補假"}
+        - {local_date: "2026-10-25", weekday: 7, is_weekend: true, is_workday: false, year: 2026, month: 10, quarter: 4, note: "臺灣光復暨金門古寧頭大捷紀念日"}
+        - {local_date: "2025-02-08", weekday: 6, is_weekend: true, is_workday: true, year: 2025, month: 2, quarter: 1, note: "補行上班"}

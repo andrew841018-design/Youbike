@@ -17,7 +17,8 @@ weather_hourly as(
     from {{ref('int_weather_station_hourly')}}
 ),
 merge as(
-    select y.station_id,w1.weather_station_id,y.min_rent_bikes,y.min_return_bikes,y.was_closed
+    select y.station_id,w1.weather_station_id,y.max_rent_bikes,y.min_rent_bikes,y.min_return_bikes,y.max_return_bikes,y.avg_rent_bikes,y.avg_return_bikes
+    ,y.was_closed
     ,w1.slot_hour,w1.observe_time,w1.temperature,w1.humidity,w1.wind_speed,w1.pressure,w1.rainfall_daily_cumulative
     ,w1.rainfall_code,y.last_ingested_at as youbike_last_ingested_at,w1.ingested_at as weather_ingested_at
     from youbike_hourly y
