@@ -1,0 +1,79 @@
+# 每次 push 到任何分支就跑：lint、架構圖、dbt 能不能解析、單元測試。
+# 結果在 GitHub 的 Actions 分頁；main 的保護規則要求這個 job 綠燈才能收 commit。
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      # 每次都是全新的空資料庫，不連任何真的資料庫
+      postgres:
+        image: postgres:16
+        env:
+          # CI 專用的拋棄式資料庫，不用密碼
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      YOUBIKE_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/youbike_test
+      YOUBIKE_TEST_DATABASE_HOST: 127.0.0.1
+      YOUBIKE_TEST_DATABASE_PORT: "5432"
+      YOUBIKE_TEST_DATABASE_NAME: youbike_test
+      YOUBIKE_TEST_DATABASE_USER: postgres
+      YOUBIKE_TEST_DATABASE_PASSWORD: ""
+      # 正式庫指到連不上的位址：有測試沒換到測試庫就會失敗
+      YOUBIKE_DATABASE_URL: postgresql://invalid@127.0.0.1:1/none
+    steps:
+      - uses: actions/checkout@v4
+
+      # dbt 用 3.12（跟本機 .venv-dbt 一樣），其他用 3.9（跟本機 .venv 一樣）
+      - uses: actions/setup-python@v5
+        id: py312
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+
+      - name: 安裝套件
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -q -r requirements.txt
+          ${{ steps.py312.outputs.python-path }} -m venv .venv-dbt
+          .venv-dbt/bin/pip install -q -r requirements-dbt.txt
+
+      - name: Lint（ruff）
+        run: |
+          .venv/bin/pip install -q ruff==0.17.8
+          .venv/bin/ruff check .
+
+      - name: README 架構圖跟程式對得上
+        run: .venv/bin/python scripts/architecture.py --check
+
+      - name: 建測試庫
+        run: |
+          createdb youbike_test
+          for f in schemas public ops; do
+            psql -v ON_ERROR_STOP=1 -q -d youbike_test -f "sql/practice/$f.sql"
+          done
+
+      - name: dbt 能解析
+        run: |
+          .venv-dbt/bin/dbt deps --project-dir dbt --profiles-dir dbt
+          .venv-dbt/bin/dbt parse --target main_test --project-dir dbt --profiles-dir dbt
+
+      - name: 單元測試
+        # test_dag_wiring.py 要 Airflow 的 venv，CI 沒裝（跟 docker-compose 的 tests 一樣跳過）
+        run: .venv/bin/python -m pytest tests/unit -q -p no:cacheprovider --ignore tests/unit/test_dag_wiring.py
