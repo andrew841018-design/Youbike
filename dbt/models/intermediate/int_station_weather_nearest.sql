@@ -1,5 +1,5 @@
 {{ config(tags=['weather'], materialized='table') }}
--- 每組 YouBike 站點座標（站號＋經緯度）配 20 km 內最近的氣象站；同距離選站號小的；配不到：氣象站 NULL、unmatched
+-- 每組 YouBike 站點座標（站號＋經緯度）配 20 km 內最近的氣象站；同距離選站號小的；配不到：氣象站 NULL
 with youbike_station as (
     select distinct station_id, latitude, longitude
     from {{ref('stg_youbike_snapshot')}}
@@ -9,7 +9,7 @@ weather_station as (
     from {{ref('stg_weather_observation')}}
 ),
 pairs as (
-    -- 每組站點座標配每個氣象站；用 left join on true：氣象站一個都沒有時，站點照樣留下來、標 unmatched
+    -- 每組站點座標配每個氣象站；用 left join on true：氣象站一個都沒有時，站點照樣留下來、氣象站 NULL
     select y.station_id, y.latitude, y.longitude,
            w.station_id as weather_station_id,
            2 * 6371 * asin(sqrt(
@@ -27,8 +27,6 @@ ranked as (
     from pairs
 )
 select station_id, latitude, longitude,
-       case when distance_km <= 20 then weather_station_id end as weather_station_id,
-       distance_km,
-       case when distance_km <= 20 then 'matched' else 'unmatched' end as match_status
+       case when distance_km <= 20 then weather_station_id end as weather_station_id
 from ranked
 where rn = 1

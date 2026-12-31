@@ -20,5 +20,4 @@ sources:
   - name: calendar
     schema: public
     tables:
-      - name: calendar
       - name: calendar_day

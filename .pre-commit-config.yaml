@@ -1,0 +1,7 @@
+# 本機 commit 前的 lint：pip install pre-commit 就會由 .githooks/pre-commit 呼叫（hook 路徑已設成 .githooks，不用 pre-commit install）。
+# 每日排程用 commit-tree 做 commit，不會經過 hook，所以同一套檢查也在 CI 跑。
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      - id: ruff

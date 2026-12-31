@@ -1,0 +1,9 @@
+#!/bin/bash
+# commit 前跑 lint（跟 CI 同一套 ruff 規則）。這個 repo 的 hook 路徑是 .githooks（git config core.hooksPath .githooks），
+# 所以不用 pre-commit install；裝了 pre-commit 就用它跑，沒裝就略過，CI 一樣會擋。
+# 每日排程用 commit-tree 做 commit，不會經過這支 hook。
+if command -v pre-commit >/dev/null 2>&1; then
+    pre-commit run
+else
+    echo "沒裝 pre-commit，略過 lint（CI 會跑同一套檢查）"
+fi

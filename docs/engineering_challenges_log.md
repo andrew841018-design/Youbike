@@ -7393,3 +7393,43 @@ def run(consumer, conn):
 4. 資料晚到 10 分鐘，那一小時的統計怎麼辦？（提示：用觀測時間分小時，不用收到的時間；再決定要等多久、晚到的要不要重算）
 
 核對依據：Kafka 官方設計文件的 Message Delivery Semantics（預設至少一次、兩種提交順序的差別）與保存期限的原始碼說明，12/24 查。partition、key 與 consumer 數量的說明是一般觀念，這次沒有逐條對官方文件。專案的部分：`src/extract/youbike.py`、`sql/practice/raw_response.sql` 的 `UNIQUE`，12/24 讀取。範例沒有實跑，`consumer` 是示意，沒有指定套件。程式沒有改。本筆記不增加驗收完成數。
+
+## 13. 事故檢討（postmortem）
+
+公司出過事故之後會寫一份檢討：發生什麼、影響多大、怎麼發現、根本原因、之後怎麼避免。重點是找出流程或系統的缺口，不怪人（blameless）。
+
+### 2026-12-24 內建碟滿，Airflow 的 dag-processor 掛掉
+
+**摘要**：電腦的內建碟幾乎被系統的 swap 檔吃滿，Airflow（當時用 standalone 模式跑）的 dag-processor 寫 log 時遇到 `No space left on device`（Errno 28）就停了。排程照跑，但這段時間新存的 DAG 不會生效。
+
+**時間線**
+| 時間 | 事件 |
+|---|---|
+| 12-24 白天 | macOS 的 fseventsd 漏記憶體，約 42 GB 被換到 swap，swap 長到 43 GB 左右；內建碟只剩約 3 GB |
+| 13:29 | dag-processor 寫 log 失敗、程序變成 defunct；scheduler 照舊跑已載入的 DAG |
+| 18:36 | 開發時才發現（約 5 小時後），不是監控通知的 |
+| 18:45 | 定下規則：內建碟低於 10 GB 就暫停測試、建映像、派 agents 這類工作 |
+| 19:29 | 重開機：swap 歸零，內建碟回到約 60 GB，Airflow 重新起來，之後的排程照常 |
+
+**影響**
+- 資料：擷取與 dbt 照常跑，沒有掉資料（raw 先 commit 的設計沒受影響）。
+- 開發：約 6 小時內存進 dags/ 的改動不會被載入；當天的測試與演練被迫暫停。
+
+**根本原因**
+1. 直接原因：內建碟空間不夠，寫 log 失敗。
+2. 為什麼會滿：swap 檔跟著記憶體洩漏一直長，Finder 跟 `du` 都看不到它佔的空間，只有重開機收得回來。
+3. 為什麼 5 小時才發現：standalone 模式把 api-server、scheduler、dag-processor 塞在同一個程序裡，其中一個掛掉，其他照常，也沒有任何東西檢查它還活著。
+
+**做得好的地方**：raw 先 commit、擷取跟轉換分開，所以 dag-processor 掛掉沒有掉資料。
+
+**之後的改善**
+| 項目 | 狀態 |
+|---|---|
+| 開工前先看內建碟，低於 10 GB 就暫停 | 已做（12-24） |
+| Phase 8 的 Docker 版把 Airflow 拆成 api-server、scheduler、dag-processor 三個容器，各有 healthcheck 和自動重啟 | Docker 版已做；正式環境仍是本機 standalone，還沒換過去 |
+| Docker 的映像、資料卷放外接碟，不佔內建碟 | 已做（12-25） |
+| 正式環境的 dag-processor 還活著嗎、內建碟剩多少，要有通知 | 還沒做 |
+
+**學到的**：服務「有在跑」不等於「每個元件都健康」；沒有健康檢查的元件，掛掉就只能靠人碰巧發現。
+
+面試可能問：「說一次你遇到的線上事故，你怎麼處理、之後怎麼避免？」可以照上面的時間線、根本原因（問三層為什麼）、改善項目回答。

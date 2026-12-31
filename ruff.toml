@@ -1,0 +1,6 @@
+# 只開會抓到 bug 的規則：F（沒定義的名字、沒用的 import／變數）、E9（語法錯）、B（常見陷阱）。格式不檢查
+target-version = "py39"
+extend-exclude = [".venv", ".venv-dbt", ".venv-airflow", "dbt/dbt_packages", "dbt/target", "data", "logs"]
+
+[lint]
+select = ["F", "E9", "B"]

@@ -31,7 +31,7 @@ with DAG(
         task_id="scrape_calendar",
         python_callable=ingest_calendar,
         retries=4,
-        op_kwargs={"year": "{{data_interval_end}}"},## 先傳完整日期，function那邊再轉成整數年份
+        op_kwargs={"year": "{{data_interval_end}}", "retry_count": "{{ti.try_number-1}}"},## 先傳完整日期，function那邊再轉成整數年份
         retry_delay=60,  # Retry after 60 seconds
         retry_exponential_backoff=True,  # Exponential backoff for retries
         max_retry_delay=600,  # Maximum retry delay of 10 minutes
