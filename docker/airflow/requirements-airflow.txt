@@ -8,3 +8,5 @@ pydantic==2.13.5
 python-dotenv==1.2.3
 # 只有 docker-compose.yml 的 tests 會用到，跟 requirements.txt 同版
 pytest==8.4.2
+# Airflow 送 metrics 給 statsd_exporter（延伸 E31，2026-12-31）；正式 .venv-airflow 同版
+statsd==4.0.1

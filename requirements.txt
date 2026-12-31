@@ -4,3 +4,4 @@ psycopg[binary]==3.2.13
 pytest==8.4.2
 python-dotenv==1.2.1
 pydantic==2.13.5
+prometheus_client==0.26.0
