@@ -14,11 +14,14 @@ dbt/logs/
 *.dump
 *.dump.partial
 
-# Markdown stays local except these three project documents
+# Markdown stays local except these six project documents
 *.[mM][dD]
 !/README.md
 !/docs/重點整理.md
 !/docs/engineering_challenges_log.md
+!/docs/demo.md
+!/docs/runbook.md
+!/docs/ai_skill_profile.md
 .venv-dbt/
 dbt/dbt_packages/
 dbt/.user.yml
